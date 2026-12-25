@@ -1,50 +1,76 @@
-import type { Unsubscribe } from '../internal/types'
-import type { Port } from './port'
-import type { Endpoint, Reply, Request } from './protocol'
-import type { MessageSender, SendOptions } from './types'
+import type { NativePort } from '../internal/browser'
+import type { Subscription, Unsubscribe } from '../internal/types'
+import type {
+  DeliveryMode,
+  EndpointRecord,
+  WireReply,
+  WireRequest,
+} from './protocol'
+import type { MessageSender, MessageTarget } from './types'
 
-import { object } from '../internal/browser'
-import { WebextError, nativeError } from '../internal/errors'
-import { assertJson } from '../internal/json'
-import { Environment } from './environment'
-import { observe, port } from './port'
+import { asRecord, observeNativePort } from '../internal/browser'
+import { toWebextError, WebextError } from '../internal/errors'
+import { assertJsonValue } from '../internal/json'
+import { BrowserEnvironment } from './environment'
 import {
-  DEFAULT_TIMEOUT,
-  PORT,
-  deadline,
-  envelope,
-  fail,
-  failure,
-  isMissing,
-  name,
-  reply,
-  request,
-  success,
-  target,
-  wire,
+  assertMessageName,
+  assertNativePort,
+  assertTimeoutMs,
+  createFailureReply,
+  createMessagingError,
+  createSuccessReply,
+  createWireMessage,
+  DEFAULT_TIMEOUT_MS,
+  isReceivingEndMissing,
+  parseEnvelope,
+  parseMessageTarget,
+  parseWireRequest,
+  PORT_NAME,
+  PROTOCOL,
+  unwrapWireReply,
+  withDeadline,
 } from './protocol'
 import { Router } from './router'
 
-type Handler = (
+export type RawMessageHandler = (
   data: unknown,
   sender: MessageSender,
-  request: Request
+  request: WireRequest,
 ) => unknown
-interface Registration {
-  owner: object
-  handler: Handler
-  pending: Set<(error: WebextError) => void>
+
+export interface HubSendOptions {
+  name: string
+  data?: unknown
+  target?: MessageTarget
+  timeoutMs?: number
+  ignoreMissing?: boolean
+  mode: DeliveryMode
+  cancellations?: Set<(error: WebextError) => void>
+  fromPage?: boolean
+  internal?: boolean
 }
+
+interface HandlerEntry {
+  owner: object
+  handler: RawMessageHandler
+  pending: Set<(error: WebextError) => void>
+  cancelReady?: (error: WebextError) => void
+}
+
 export class MessageHub {
-  private handlers = new Map<string, Registration>()
+  private handlers = new Map<string, HandlerEntry>()
   private instanceId = ''
   private generation = 0
+  private desiredRevision = 0
+  private syncedRevision = -1
   private router: Router | undefined
-  private connection: Port | undefined
-  private endpoint: Endpoint | undefined
-  private removePort: (() => void) | undefined
-  private removeControl: (() => void) | undefined
-  private controls = new Map<
+  private explicitBackground = false
+  private internalRouterUsers = 0
+  private connection: NativePort | undefined
+  private endpoint: EndpointRecord | undefined
+  private removePortListeners: (() => void) | undefined
+  private removeControlListener: (() => void) | undefined
+  private pendingControls = new Map<
     string,
     { resolve(value: unknown): void; reject(error: unknown): void }
   >()
@@ -53,19 +79,20 @@ export class MessageHub {
   private registrationObservers = new Set<(error: unknown) => void>()
   private disconnectObservers = new Set<(sender: MessageSender) => void>()
   private updating: Promise<void> | undefined
-  private pendingConnections = new Set<
-    (error: ReturnType<typeof fail>) => void
-  >()
+  private pendingConnections = new Set<(error: WebextError) => void>()
+
   constructor(
-    private env = new Environment(),
-    private pageProxy = false
+    private env = new BrowserEnvironment(),
+    private pageProxy = false,
   ) {}
+
   observeRegistrationErrors(callback: (error: unknown) => void): Unsubscribe {
     this.registrationObservers.add(callback)
     return () => {
       this.registrationObservers.delete(callback)
     }
   }
+
   observeDisconnects(callback: (sender: MessageSender) => void): Unsubscribe {
     this.disconnectObservers.add(callback)
     return () => {
@@ -75,28 +102,20 @@ export class MessageHub {
 
   pageHub(): MessageHub {
     const context = this.env.context.get()
-    if (context.kind !== 'content-script' || context.world !== 'ISOLATED')
-      throw fail(
+    if (context.kind !== 'content-script' || context.world !== 'ISOLATED') {
+      throw createMessagingError(
         'CONTEXT_UNAVAILABLE',
-        'ブリッジは ISOLATED world の Content Script でのみ設置できます'
+        'ブリッジは ISOLATED world の Content Script でのみ設置できます',
       )
+    }
     return new MessageHub(this.env, true)
   }
 
-  startBackground(): Unsubscribe {
-    if (this.router)
-      throw fail(
-        'INVALID_ARGUMENT',
-        'Background のルーターはすでに起動しています'
-      )
-    if (this.env.context.get().kind !== 'background')
-      throw fail(
-        'CONTEXT_UNAVAILABLE',
-        'startBackground() は Background で呼び出してください'
-      )
+  private startRouterIfNeeded(): Router {
+    if (this.router) return this.router
     const router = new Router(
       this.env,
-      (r, s) => this.dispatch(r, s),
+      (wireRequest, sender) => this.dispatch(wireRequest, sender),
       (sender) => {
         for (const callback of this.disconnectObservers) {
           try {
@@ -105,7 +124,7 @@ export class MessageHub {
             /* Independent lifecycle observers. */
           }
         }
-      }
+      },
     )
     try {
       router.start()
@@ -114,78 +133,206 @@ export class MessageHub {
       throw error
     }
     this.router = router
-    return () => {
-      if (this.router === router) {
-        this.router = undefined
-        router.stop()
-        for (const cancel of this.pendingConnections)
-          cancel(fail('TRANSPORT_CLOSED', 'ルーターが停止しました'))
-      }
+    return router
+  }
+
+  private stopRouterIfUnused(): void {
+    if (this.explicitBackground || this.internalRouterUsers > 0) return
+    const router = this.router
+    if (!router) return
+    this.router = undefined
+    router.stop()
+    for (const cancel of this.pendingConnections) {
+      cancel(createMessagingError('TRANSPORT_CLOSED', 'ルーターが停止しました'))
     }
   }
-  on(
-    owner: object,
-    key: string,
-    handler: Handler,
-    internal = false
-  ): Unsubscribe {
-    name(key, internal)
-    if (typeof handler !== 'function')
-      throw fail('INVALID_ARGUMENT', 'ハンドラーには関数を指定してください')
-    if (this.handlers.has(key))
-      throw fail(
+
+  /** Background のルーターを明示的に起動します（二重起動はエラー）。 */
+  startBackground(): Unsubscribe {
+    if (this.explicitBackground) {
+      throw createMessagingError(
         'INVALID_ARGUMENT',
-        'この実行環境では、このメッセージ名のハンドラーがすでに登録されています'
+        'Background のルーターはすでに起動しています',
       )
-    const context = this.env.context.get()
-    if (context.kind === 'unknown')
-      throw fail(
+    }
+    if (this.env.context.get().kind !== 'background') {
+      throw createMessagingError(
         'CONTEXT_UNAVAILABLE',
-        '実行場所を特定できないため、ハンドラーを登録できません'
+        'startMessagingBackground() は Background で呼び出してください',
       )
-    if (context.kind === 'content-script' && context.world === 'MAIN')
-      throw fail('UNSUPPORTED_OPERATION', 'MAIN world ではブリッジが必要です')
-    this.instanceId ||= crypto.randomUUID()
-    const registration = {
-      owner,
-      handler,
-      pending: new Set<(error: WebextError) => void>(),
     }
-    this.handlers.set(key, registration)
-    try {
-      if (context.kind !== 'background') this.ensureControl()
-    } catch (error) {
-      this.handlers.delete(key)
-      throw error
-    }
-    this.schedule()
+    this.startRouterIfNeeded()
+    this.explicitBackground = true
     let active = true
     return () => {
       if (!active) return
       active = false
-      if (this.handlers.get(key) === registration) {
-        for (const cancel of registration.pending)
-          cancel(fail('TRANSPORT_CLOSED', 'ハンドラーの登録が解除されました'))
-        this.handlers.delete(key)
-        this.schedule()
-      }
+      this.explicitBackground = false
+      this.stopRouterIfUnused()
     }
   }
+
+  /**
+   * 内部サービス（storage / popout）用に Background のルーターを確保します。
+   * すでに起動していればそのまま共有し、すべての利用者が解除されたときに停止します。
+   */
+  ensureBackgroundRouter(): Unsubscribe {
+    if (this.env.context.get().kind !== 'background') {
+      throw createMessagingError(
+        'CONTEXT_UNAVAILABLE',
+        'Background のサービス登録は Background で呼び出してください',
+      )
+    }
+    this.startRouterIfNeeded()
+    this.internalRouterUsers++
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      this.internalRouterUsers = Math.max(0, this.internalRouterUsers - 1)
+      this.stopRouterIfUnused()
+    }
+  }
+
+  on(
+    owner: object,
+    messageName: string,
+    handler: RawMessageHandler,
+    internal = false,
+  ): Subscription {
+    assertMessageName(messageName, internal)
+    if (typeof handler !== 'function') {
+      throw createMessagingError(
+        'INVALID_ARGUMENT',
+        'ハンドラーには関数を指定してください',
+      )
+    }
+    if (this.handlers.has(messageName)) {
+      throw createMessagingError(
+        'INVALID_ARGUMENT',
+        'この実行環境では、このメッセージ名のハンドラーがすでに登録されています',
+      )
+    }
+
+    const context = this.env.context.get()
+    if (context.kind === 'unknown') {
+      throw createMessagingError(
+        'CONTEXT_UNAVAILABLE',
+        '実行場所を特定できないため、ハンドラーを登録できません',
+      )
+    }
+    if (context.kind === 'content-script' && context.world === 'MAIN') {
+      throw createMessagingError(
+        'UNSUPPORTED_OPERATION',
+        'MAIN world ではブリッジが必要です',
+      )
+    }
+
+    this.instanceId ||= crypto.randomUUID()
+    let active = true
+    let settled = false
+    let rejectCancelled!: (error: WebextError) => void
+    const cancelled = new Promise<never>((_, reject) => {
+      rejectCancelled = reject
+    })
+
+    const entry: HandlerEntry = {
+      owner,
+      handler,
+      pending: new Set(),
+      cancelReady: (error) => {
+        if (!settled) rejectCancelled(error)
+      },
+    }
+    this.handlers.set(messageName, entry)
+    this.desiredRevision++
+
+    try {
+      if (context.kind !== 'background') this.ensureReconnectListener()
+    } catch (error) {
+      this.handlers.delete(messageName)
+      this.desiredRevision++
+      throw error
+    }
+
+    const registrationTask = this.scheduleRegistration()
+
+    const ready = Promise.race([
+      registrationTask.then(() => {
+        if (this.env.context.get().kind === 'background' && !this.router) {
+          throw createMessagingError(
+            'ROUTER_UNAVAILABLE',
+            'Background のルーターが起動していません',
+          )
+        }
+      }),
+      cancelled,
+    ])
+
+    void ready.then(
+      () => {
+        settled = true
+      },
+      () => {
+        settled = true
+      },
+    )
+
+    const unsubscribe: Unsubscribe = () => {
+      if (!active) return
+      active = false
+      if (!settled) {
+        rejectCancelled(
+          createMessagingError(
+            'TRANSPORT_CLOSED',
+            '準備が完了する前にハンドラーの登録が解除されました',
+          ),
+        )
+      }
+      if (this.handlers.get(messageName) === entry) {
+        for (const cancel of entry.pending) {
+          cancel(
+            createMessagingError(
+              'TRANSPORT_CLOSED',
+              'ハンドラーの登録が解除されました',
+            ),
+          )
+        }
+        this.handlers.delete(messageName)
+        this.desiredRevision++
+        void this.scheduleRegistration()
+      }
+    }
+
+    return Object.assign(unsubscribe, { ready })
+  }
+
   dispose(owner: object): void {
     let changed = false
-    for (const [key, registration] of this.handlers)
-      if (registration.owner === owner) {
-        for (const cancel of registration.pending)
-          cancel(fail('TRANSPORT_CLOSED', '受信側が破棄されました'))
-        this.handlers.delete(key)
+    for (const [messageName, entry] of this.handlers) {
+      if (entry.owner === owner) {
+        entry.cancelReady?.(
+          createMessagingError('TRANSPORT_CLOSED', '受信側が破棄されました'),
+        )
+        for (const cancel of entry.pending) {
+          cancel(
+            createMessagingError('TRANSPORT_CLOSED', '受信側が破棄されました'),
+          )
+        }
+        this.handlers.delete(messageName)
         changed = true
       }
-    if (changed) this.schedule()
+    }
+    if (changed) {
+      this.desiredRevision++
+      void this.scheduleRegistration()
+    }
   }
-  private schedule(): void {
+
+  private scheduleRegistration(): Promise<void> {
     // Attach rejection handling immediately; ready/send observes registration errors.
     const previous = this.registration
-    this.registration = (async () => {
+    const next = (async () => {
       try {
         await previous
       } catch {
@@ -193,245 +340,342 @@ export class MessageHub {
       }
       this.registrationError = undefined
       try {
-        await this.update(Date.now() + DEFAULT_TIMEOUT)
+        await this.updateRegistration(Date.now() + DEFAULT_TIMEOUT_MS)
       } catch (error) {
         this.registrationError = error
         throw error
       }
     })()
-    void this.registration.catch(() => {})
+    this.registration = next
+    void next.catch(() => {})
+    return next
   }
-  async ready(until = Date.now() + DEFAULT_TIMEOUT): Promise<void> {
-    if (this.env.context.get().kind === 'unknown')
-      throw fail('CONTEXT_UNAVAILABLE', 'messaging の実行場所を特定できません')
+
+  async ready(deadlineMs = Date.now() + DEFAULT_TIMEOUT_MS): Promise<void> {
+    if (this.env.context.get().kind === 'unknown') {
+      throw createMessagingError(
+        'CONTEXT_UNAVAILABLE',
+        'messaging の実行場所を特定できません',
+      )
+    }
+
     try {
       let snapshot: Promise<void>
       do {
         snapshot = this.registration
-        await deadline(snapshot, until)
+        await withDeadline(snapshot, deadlineMs)
       } while (snapshot !== this.registration)
-      if (this.updating) await deadline(this.updating, until)
+      if (this.updating) await withDeadline(this.updating, deadlineMs)
     } catch (error) {
-      if (Date.now() >= until) throw error
+      if (Date.now() >= deadlineMs) throw error
     }
+
     if (
-      this.handlers.size &&
+      this.handlers.size > 0 &&
       this.env.context.get().kind === 'background' &&
       !this.router
-    )
-      throw fail(
+    ) {
+      throw createMessagingError(
         'ROUTER_UNAVAILABLE',
-        'Background のルーターが起動していません'
+        'Background のルーターが起動していません',
       )
+    }
+
     if (
       this.registrationError ||
-      (this.handlers.size && !this.router && !this.connection)
+      (this.handlers.size > 0 && !this.router && !this.connection) ||
+      (this.env.context.get().kind !== 'background' &&
+        this.syncedRevision !== this.desiredRevision)
     ) {
-      let last: unknown
+      let lastError: unknown
       for (const delay of [0, 25, 100]) {
-        if (delay)
-          await deadline(
+        if (delay > 0) {
+          await withDeadline(
             new Promise((resolve) => setTimeout(resolve, delay)),
-            until
+            deadlineMs,
           )
+        }
         try {
-          await this.update(until)
+          await this.updateRegistration(deadlineMs)
           this.registrationError = undefined
           return
         } catch (error) {
-          last = error
+          lastError = error
         }
       }
-      throw last
+      throw lastError
     }
   }
-  private ensureControl(): void {
-    if (this.removeControl) return
-    this.removeControl = this.env.listen(
+
+  private ensureReconnectListener(): void {
+    if (this.removeControlListener) return
+    this.removeControlListener = this.env.listen(
       ['runtime', 'onMessage'],
       (value, nativeSender, respond) => {
-        const v = object(value)
+        const record = asRecord(value)
         if (
-          v?.protocol !== wire('').protocol ||
-          v.type !== 'reconnect' ||
-          v.instanceId !== this.instanceId ||
-          !this.handlers.size
-        )
+          record?.protocol !== PROTOCOL ||
+          record.type !== 'reconnect' ||
+          record.instanceId !== this.instanceId ||
+          this.handlers.size === 0
+        ) {
           return
+        }
         if (typeof respond !== 'function') return
+        const sendResponse = respond as (reply: unknown) => void
+
         void (async () => {
-          const id = typeof v.id === 'string' ? v.id : ''
+          const id = typeof record.id === 'string' ? record.id : ''
           try {
-            envelope(value)
+            parseEnvelope(value)
             this.env.sender(nativeSender)
             if (
               !id ||
-              typeof v.deadline !== 'number' ||
-              v.deadline <= Date.now()
-            )
-              throw fail('VALIDATION_ERROR', '再接続の制御メッセージが不正です')
-            await this.ready(v.deadline)
-            respond(success(id, undefined))
+              typeof record.deadline !== 'number' ||
+              record.deadline <= Date.now()
+            ) {
+              throw createMessagingError(
+                'VALIDATION_ERROR',
+                '再接続の制御メッセージが不正です',
+              )
+            }
+            await this.ready(record.deadline)
+            sendResponse(createSuccessReply(id, undefined))
           } catch (error) {
-            respond(failure(id, error))
+            sendResponse(createFailureReply(id, error))
           }
         })()
         return true
-      }
+      },
     )
   }
-  private connect(): Port {
+
+  private connectPort(): NativePort {
     if (this.connection) return this.connection
     const connect = this.env.method('runtime', 'connect')
-    if (!connect)
-      throw fail('CONTEXT_UNAVAILABLE', 'runtime.connect がありません')
-    const p = port(connect({ name: PORT }))
-    this.connection = p
-    this.removePort = observe(
-      p,
+    if (!connect) {
+      throw createMessagingError(
+        'CONTEXT_UNAVAILABLE',
+        'runtime.connect がありません',
+      )
+    }
+    const port = assertNativePort(connect({ name: PORT_NAME }))
+    this.connection = port
+    this.removePortListeners = observeNativePort(
+      port,
       (value) => {
-        void this.portMessage(p, value)
+        void this.handlePortMessage(port, value)
       },
       () => {
         this.env.value('runtime', 'lastError')
-        if (this.connection !== p) return
-        this.removePort?.()
-        this.removePort = undefined
+        if (this.connection !== port) return
+        this.removePortListeners?.()
+        this.removePortListeners = undefined
         this.connection = undefined
-        for (const pending of this.controls.values())
+        this.syncedRevision = -1
+        for (const pending of this.pendingControls.values()) {
           pending.reject(
-            fail('TRANSPORT_CLOSED', '登録用の Port が切断されました')
+            createMessagingError(
+              'TRANSPORT_CLOSED',
+              '登録用の Port が切断されました',
+            ),
           )
-        this.controls.clear()
-        for (const cancel of this.pendingConnections)
-          cancel(fail('TRANSPORT_CLOSED', '受信用の Port が切断されました'))
+        }
+        this.pendingControls.clear()
+        for (const cancel of this.pendingConnections) {
+          cancel(
+            createMessagingError(
+              'TRANSPORT_CLOSED',
+              '受信用の Port が切断されました',
+            ),
+          )
+        }
         // Keep only the passive reconnect listener. No idle retries or heartbeat.
-      }
+      },
     )
-    return p
+    return port
   }
-  private async portMessage(p: Port, value: unknown): Promise<void> {
-    const id =
-      typeof object(value)?.id === 'string' ? String(object(value)?.id) : ''
+
+  private async handlePortMessage(
+    port: NativePort,
+    value: unknown,
+  ): Promise<void> {
+    const rawId = asRecord(value)?.id
+    const messageId = typeof rawId === 'string' ? rawId : ''
     try {
-      const v = envelope(value)
-      if (!v || !id) return
-      if (v.type === 'reply') {
-        const pending = this.controls.get(id)
+      const record = parseEnvelope(value)
+      if (!record || !messageId) return
+
+      if (record.type === 'reply') {
+        const pending = this.pendingControls.get(messageId)
         if (pending) {
-          this.controls.delete(id)
+          this.pendingControls.delete(messageId)
           pending.resolve(value)
         }
         return
       }
+
       if (
-        v.type !== 'deliver' ||
-        v.instanceId !== this.instanceId ||
-        this.connection !== p
-      )
-        throw fail('VALIDATION_ERROR', '配信メッセージが不正です')
-      const r = request(v.request)
-      const from = object(v.sender)
-      if (
-        !from ||
-        typeof from.id !== 'string' ||
-        !['extension', 'page'].includes(String(from.trust)) ||
-        !['background', 'content-script', 'extension-page'].includes(
-          String(from.context)
+        record.type !== 'deliver' ||
+        record.instanceId !== this.instanceId ||
+        this.connection !== port
+      ) {
+        throw createMessagingError(
+          'VALIDATION_ERROR',
+          '配信メッセージが不正です',
         )
+      }
+
+      const wireRequest = parseWireRequest(record.request)
+      const sender = asRecord(record.sender)
+      if (
+        !sender ||
+        typeof sender.id !== 'string' ||
+        (sender.trust !== 'extension' && sender.trust !== 'page') ||
+        (sender.context !== 'background' &&
+          sender.context !== 'content-script' &&
+          sender.context !== 'extension-page')
+      ) {
+        throw createMessagingError(
+          'VALIDATION_ERROR',
+          'ブラウザの送信元情報が不正です',
+        )
+      }
+
+      const response = await this.dispatch(
+        wireRequest,
+        sender as unknown as MessageSender,
       )
-        throw fail('VALIDATION_ERROR', 'ブラウザの送信元情報が不正です')
-      const response = await this.dispatch(r, from as unknown as MessageSender)
-      if (!response.ok && response.error.code === 'NO_RECEIVER')
-        throw fail(
+      if (!response.ok && response.error.code === 'NO_RECEIVER') {
+        throw createMessagingError(
           'TRANSPORT_CLOSED',
-          '選択した受信ハンドラーは解除されています'
+          '選択した受信ハンドラーは解除されています',
         )
-      const result = reply(response, r.id)
-      if (this.connection === p && r.deadline > Date.now())
-        p.postMessage(success(id, result))
+      }
+      const result = unwrapWireReply(response, wireRequest.id)
+      if (this.connection === port && wireRequest.deadline > Date.now()) {
+        port.postMessage(createSuccessReply(messageId, result))
+      }
     } catch (error) {
-      if (id && this.connection === p) {
+      if (messageId && this.connection === port) {
         try {
-          p.postMessage(failure(id, error))
+          port.postMessage(createFailureReply(messageId, error))
         } catch {
           /* Port owner handles disconnect. */
         }
       }
     }
   }
-  private async update(until: number): Promise<void> {
-    if (this.updating) return await deadline(this.updating, until)
-    const updating = this.performUpdate(until)
-    this.updating = updating
-    try {
-      await updating
-    } finally {
-      if (this.updating === updating) this.updating = undefined
+
+  private async updateRegistration(deadlineMs: number): Promise<void> {
+    while (true) {
+      if (this.updating) {
+        await withDeadline(this.updating, deadlineMs)
+        if (
+          this.syncedRevision === this.desiredRevision &&
+          (this.handlers.size === 0 || this.connection || this.router)
+        ) {
+          return
+        }
+      }
+      const task = this.performRegistrationUpdate(deadlineMs)
+      this.updating = task
+      try {
+        await task
+      } finally {
+        if (this.updating === task) this.updating = undefined
+      }
+      if (
+        this.env.context.get().kind === 'background' ||
+        this.syncedRevision === this.desiredRevision
+      ) {
+        return
+      }
     }
   }
-  private async performUpdate(until: number): Promise<void> {
+
+  private async performRegistrationUpdate(deadlineMs: number): Promise<void> {
     const context = this.env.context.get()
     if (context.kind === 'background') return
-    if (!this.handlers.size && !this.connection && !this.endpoint) {
-      this.removeControl?.()
-      this.removeControl = undefined
+
+    const targetRevision = this.desiredRevision
+    if (this.handlers.size === 0 && !this.connection && !this.endpoint) {
+      this.removeControlListener?.()
+      this.removeControlListener = undefined
+      this.syncedRevision = targetRevision
       return
     }
+
     if (!this.endpoint) {
-      const info = await deadline(this.env.context.resolve(), until)
-      if (info.kind === 'unknown' || info.kind === 'background')
-        throw fail('CONTEXT_UNAVAILABLE', '受信側の実行場所を特定できません')
-      if (info.kind === 'content-script' && info.world === 'MAIN')
-        throw fail('UNSUPPORTED_OPERATION', 'MAIN world ではブリッジが必要です')
+      const resolved = await withDeadline(
+        this.env.context.resolve(),
+        deadlineMs,
+      )
+      if (resolved.kind === 'unknown' || resolved.kind === 'background') {
+        throw createMessagingError(
+          'CONTEXT_UNAVAILABLE',
+          '受信側の実行場所を特定できません',
+        )
+      }
+      if (resolved.kind === 'content-script' && resolved.world === 'MAIN') {
+        throw createMessagingError(
+          'UNSUPPORTED_OPERATION',
+          'MAIN world ではブリッジが必要です',
+        )
+      }
       this.endpoint = {
         instanceId: this.instanceId,
         generation: 0,
         names: [],
-        context: info.kind,
-        ...(info.kind === 'content-script'
+        context: resolved.kind,
+        ...(resolved.kind === 'content-script'
           ? {
               world: this.pageProxy ? ('MAIN' as const) : ('ISOLATED' as const),
             }
           : {}),
       }
     }
-    const p = this.connect()
-    const id = crypto.randomUUID()
-    const endpoint = {
+
+    const port = this.connectPort()
+    const controlId = crypto.randomUUID()
+    const endpoint: EndpointRecord = {
       ...this.endpoint,
       generation: ++this.generation,
       names: [...this.handlers.keys()],
     }
+
     try {
-      const ack = await deadline(
+      const ack = await withDeadline(
         new Promise<unknown>((resolve, reject) => {
-          this.controls.set(id, { resolve, reject })
+          this.pendingControls.set(controlId, { resolve, reject })
           try {
-            p.postMessage(
-              wire(endpoint.names.length ? 'register' : 'unregister', {
-                id,
-                endpoint,
-              })
+            port.postMessage(
+              createWireMessage(
+                endpoint.names.length > 0 ? 'register' : 'unregister',
+                { id: controlId, endpoint },
+              ),
             )
           } catch (error) {
-            reject(nativeError('messaging.register', error))
+            reject(toWebextError('messaging.register', error))
           }
         }),
-        until
+        deadlineMs,
       )
-      reply(ack, id)
-      if (!endpoint.names.length && !this.handlers.size) this.release()
-    } catch (error) {
-      if (this.connection === p) {
-        this.connection = undefined
-        this.removePort?.()
-        this.removePort = undefined
-        p.disconnect()
+      unwrapWireReply(ack, controlId)
+      this.syncedRevision = targetRevision
+      if (endpoint.names.length === 0 && this.handlers.size === 0) {
+        this.releasePort()
       }
-      if (!this.handlers.size) {
-        this.removeControl?.()
-        this.removeControl = undefined
+    } catch (error) {
+      if (this.connection === port) {
+        this.connection = undefined
+        this.removePortListeners?.()
+        this.removePortListeners = undefined
+        port.disconnect()
+      }
+      if (this.handlers.size === 0) {
+        this.removeControlListener?.()
+        this.removeControlListener = undefined
       }
       for (const callback of this.registrationObservers) {
         try {
@@ -442,141 +686,189 @@ export class MessageHub {
       }
       throw error
     } finally {
-      this.controls.delete(id)
+      this.pendingControls.delete(controlId)
     }
   }
-  private release(): void {
-    const p = this.connection
+
+  private releasePort(): void {
+    const port = this.connection
     this.connection = undefined
-    this.removePort?.()
-    this.removePort = undefined
-    this.removeControl?.()
-    this.removeControl = undefined
+    this.removePortListeners?.()
+    this.removePortListeners = undefined
+    this.removeControlListener?.()
+    this.removeControlListener = undefined
     this.endpoint = undefined
-    p?.disconnect()
+    port?.disconnect()
   }
+
   async internalInstance(): Promise<string> {
     await this.ready()
-    if (!this.endpoint)
-      throw fail('CONTEXT_UNAVAILABLE', '受信用のエンドポイントがありません')
+    if (!this.endpoint) {
+      throw createMessagingError(
+        'CONTEXT_UNAVAILABLE',
+        '受信用のエンドポイントがありません',
+      )
+    }
     return this.instanceId
   }
-  async dispatch(r: Request, from: MessageSender): Promise<Reply> {
+
+  async dispatch(
+    wireRequest: WireRequest,
+    sender: MessageSender,
+  ): Promise<WireReply> {
     try {
-      if (r.deadline <= Date.now())
-        throw fail('TIMEOUT', '要求の期限が切れました')
-      const registered = this.handlers.get(r.name)
-      if (!registered)
-        throw fail('NO_RECEIVER', 'ハンドラーが登録されていません')
-      const invoke = async () => {
+      if (wireRequest.deadline <= Date.now()) {
+        throw createMessagingError('TIMEOUT', '要求の期限が切れました')
+      }
+      const entry = this.handlers.get(wireRequest.name)
+      if (!entry) {
+        throw createMessagingError(
+          'NO_RECEIVER',
+          'ハンドラーが登録されていません',
+        )
+      }
+
+      const invokeHandler = async () => {
         try {
-          return await registered.handler(r.data, from, r)
+          return await entry.handler(wireRequest.data, sender, wireRequest)
         } catch (cause) {
           if (
-            (this.pageProxy || r.name.startsWith('__webext_utils')) &&
+            (this.pageProxy || wireRequest.name.startsWith('__webext_utils')) &&
             cause instanceof WebextError
-          )
+          ) {
             throw cause
+          }
           throw new WebextError(
             'HANDLER_ERROR',
             'messaging.handler',
             '受信ハンドラーで例外が発生しました',
-            { cause }
+            { cause },
           )
         }
       }
-      const value = await deadline(
-        invoke(),
-        r.deadline,
+
+      const value = await withDeadline(
+        invokeHandler(),
+        wireRequest.deadline,
         this.pendingConnections,
-        registered.pending
+        entry.pending,
       )
-      if (r.mode !== 'send' && value !== undefined)
-        throw fail('HANDLER_ERROR', '通知の受信ハンドラーは値を返せません')
-      return success(r.id, value)
+      if (wireRequest.mode !== 'send' && value !== undefined) {
+        throw createMessagingError(
+          'HANDLER_ERROR',
+          '通知の受信ハンドラーは値を返せません',
+        )
+      }
+      return createSuccessReply(wireRequest.id, value)
     } catch (error) {
-      return failure(r.id, error)
+      return createFailureReply(wireRequest.id, error)
     }
   }
-  async send(
-    key: string,
-    data: unknown,
-    options: SendOptions,
-    mode: Request['mode'],
-    cancellations: Set<(error: ReturnType<typeof fail>) => void>,
-    page = false,
-    internal = false
-  ): Promise<unknown> {
-    name(key, internal)
-    assertJson(data, 'messaging.send', true)
-    const timeout = options.timeoutMs ?? DEFAULT_TIMEOUT
-    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2147483647)
-      throw fail(
-        'INVALID_ARGUMENT',
-        'timeoutMs にはタイマーで使える正の有限値を指定してください'
-      )
+
+  async send(options: HubSendOptions): Promise<unknown> {
+    const internal = options.internal ?? false
+    assertMessageName(options.name, internal)
+    assertJsonValue(options.data, 'messaging.send', true)
+
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    assertTimeoutMs(timeoutMs)
+
     if (
       options.ignoreMissing !== undefined &&
       typeof options.ignoreMissing !== 'boolean'
+    ) {
+      throw createMessagingError(
+        'INVALID_ARGUMENT',
+        'ignoreMissing には真偽値を指定してください',
+      )
+    }
+    if (options.mode === 'all' && !options.target) {
+      throw createMessagingError(
+        'INVALID_ARGUMENT',
+        'notifyAll() では target を明示してください',
+      )
+    }
+
+    const resolvedTarget = parseMessageTarget(
+      options.target ?? { context: 'background' },
     )
-      throw fail(
-        'INVALID_ARGUMENT',
-        'ignoreMissing には真偽値を指定してください'
-      )
-    if (mode === 'all' && !options.target)
-      throw fail(
-        'INVALID_ARGUMENT',
-        'notifyAll() では target を明示してください'
-      )
-    const to = target(options.target ?? { context: 'background' })
     const context = this.env.context.get()
-    if (context.kind === 'unknown')
-      throw fail('CONTEXT_UNAVAILABLE', 'messaging の実行場所を特定できません')
-    if (context.kind === 'content-script' && context.world === 'MAIN')
-      throw fail('UNSUPPORTED_OPERATION', 'MAIN world ではブリッジが必要です')
-    const r: Request = {
-      ...wire('request'),
+    if (context.kind === 'unknown') {
+      throw createMessagingError(
+        'CONTEXT_UNAVAILABLE',
+        'messaging の実行場所を特定できません',
+      )
+    }
+    if (context.kind === 'content-script' && context.world === 'MAIN') {
+      throw createMessagingError(
+        'UNSUPPORTED_OPERATION',
+        'MAIN world ではブリッジが必要です',
+      )
+    }
+
+    const wireRequest: WireRequest = {
+      ...createWireMessage('request'),
       type: 'request',
       id: crypto.randomUUID(),
-      deadline: Date.now() + timeout,
-      name: key,
-      target: to,
-      mode,
-      ...(page ? { page: true } : {}),
-      ...(data === undefined ? {} : { data }),
-    } as Request
+      deadline: Date.now() + timeoutMs,
+      name: options.name,
+      target: resolvedTarget,
+      mode: options.mode,
+      ...(options.fromPage ? { page: true } : {}),
+      ...(options.data === undefined ? {} : { data: options.data }),
+    } as WireRequest
+
     const execute = async () => {
-      if (this.handlers.size) await this.ready(r.deadline)
-      if (this.router)
-        return reply(await this.router.route(r, this.env.ownSender()), r.id)
-      if (context.kind === 'background')
-        throw fail(
-          'ROUTER_UNAVAILABLE',
-          'Background のルーターが起動していません'
+      if (this.handlers.size > 0) await this.ready(wireRequest.deadline)
+      if (this.router) {
+        return unwrapWireReply(
+          await this.router.route(wireRequest, this.env.ownSender()),
+          wireRequest.id,
         )
-      const send = this.env.method('runtime', 'sendMessage')
-      if (!send)
-        throw fail('CONTEXT_UNAVAILABLE', 'runtime.sendMessage を使えません')
-      let result: unknown
-      try {
-        result = await send(r)
-      } catch (cause) {
-        if (isMissing(cause))
-          throw fail(
-            'ROUTER_UNAVAILABLE',
-            'Background のルーターが待ち受けていません'
-          )
-        throw nativeError('runtime.sendMessage', cause)
       }
-      if (result === undefined)
-        throw fail(
+      if (context.kind === 'background') {
+        throw createMessagingError(
           'ROUTER_UNAVAILABLE',
-          'Background のルーターが待ち受けていません'
+          'Background のルーターが起動していません',
         )
-      return reply(result, r.id)
+      }
+
+      const sendMessage = this.env.method('runtime', 'sendMessage')
+      if (!sendMessage) {
+        throw createMessagingError(
+          'CONTEXT_UNAVAILABLE',
+          'runtime.sendMessage を使えません',
+        )
+      }
+
+      let rawReply: unknown
+      try {
+        rawReply = await sendMessage(wireRequest)
+      } catch (cause) {
+        if (isReceivingEndMissing(cause)) {
+          throw createMessagingError(
+            'ROUTER_UNAVAILABLE',
+            'Background のルーターが待ち受けていません',
+          )
+        }
+        throw toWebextError('runtime.sendMessage', cause)
+      }
+      if (rawReply === undefined) {
+        throw createMessagingError(
+          'ROUTER_UNAVAILABLE',
+          'Background のルーターが待ち受けていません',
+        )
+      }
+      return unwrapWireReply(rawReply, wireRequest.id)
     }
+
+    const cancellations = options.cancellations ?? new Set()
     try {
-      const value = await deadline(execute(), r.deadline, cancellations)
+      const value = await withDeadline(
+        execute(),
+        wireRequest.deadline,
+        cancellations,
+      )
       return options.ignoreMissing ? { delivered: true, value } : value
     } catch (error) {
       if (
@@ -584,16 +876,17 @@ export class MessageHub {
         error instanceof Error &&
         'code' in error &&
         error.code === 'NO_RECEIVER'
-      )
+      ) {
         return { delivered: false }
+      }
       throw error
     }
   }
 }
 
-let shared: MessageHub | undefined
+let sharedHub: MessageHub | undefined
 
-/** Returns the hub shared by every messaging client in this JavaScript realm. */
+/** この JavaScript 環境で共有される {@link MessageHub} を返します。 */
 export function currentHub(): MessageHub {
-  return (shared ??= new MessageHub())
+  return (sharedHub ??= new MessageHub())
 }

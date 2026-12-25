@@ -1,7 +1,30 @@
 import type { SidePanelEvent } from '../../src/side-panel'
 
-import { nativeMethod } from '../../src/internal/browser'
-import { isWebextError, webextSidePanel as panel } from '../../src/side-panel'
+import { getNativeMethod as nativeMethod } from '../../src/internal/browser'
+import {
+  closeSidePanel,
+  getSidePanelPage,
+  isSidePanelOpen,
+  isWebextError,
+  onSidePanelClosed,
+  onSidePanelOpened,
+  openSidePanel,
+  resetSidePanelPage,
+  setSidePanelPage,
+  toggleSidePanel,
+} from '../../src/side-panel'
+
+const panel = {
+  open: openSidePanel,
+  close: closeSidePanel,
+  toggle: toggleSidePanel,
+  isOpen: isSidePanelOpen,
+  setPage: setSidePanelPage,
+  getPage: getSidePanelPage,
+  resetPage: resetSidePanelPage,
+  onOpened: onSidePanelOpened,
+  onClosed: onSidePanelClosed,
+}
 
 declare const TEST_ORIGIN: string
 const url = (path: string) => String(nativeMethod('runtime', 'getURL')?.(path))
@@ -16,7 +39,7 @@ let tabId = 0
 async function panelUrl(): Promise<unknown> {
   const contexts = (await nativeMethod(
     'runtime',
-    'getContexts'
+    'getContexts',
   )?.({
     contextTypes: ['SIDE_PANEL'],
   })) as { documentUrl?: string }[]
@@ -41,7 +64,7 @@ async function rejects(run: () => Promise<unknown>, code: string) {
   } catch (error) {
     assert(
       isWebextError(error) && error.code === code,
-      `Expected ${code}: ${String(error)}`
+      `Expected ${code}: ${String(error)}`,
     )
     return
   }
@@ -75,7 +98,7 @@ async function expectOpen(count: number) {
   assert(opened.at(-1)?.windowId === windowId, 'Opened event window')
   assert(
     opened.at(-1)?.page === url('panel.html?global#route'),
-    'Event page keeps the query and hash'
+    'Event page keeps the query and hash',
   )
   assert(await panel.isOpen(), 'isOpen() after open')
   assert(await panel.isOpen({ windowId }), 'isOpen({ windowId }) after open')
@@ -180,7 +203,7 @@ const steps: [string, () => Promise<void>][] = [
       await until(() => opened.length > count, 'opened event')
       assert(
         opened.at(-1)?.page === url('panel.html?window'),
-        `Opened page: ${opened.at(-1)?.page}`
+        `Opened page: ${opened.at(-1)?.page}`,
       )
       await shows('panel.html?window')
     },
@@ -195,7 +218,7 @@ const steps: [string, () => Promise<void>][] = [
       // Another active tab shows the window page; returning shows the tab page.
       const other = (await nativeMethod(
         'tabs',
-        'create'
+        'create',
       )?.({
         windowId,
         url: url('panel.html?other-tab'),
@@ -209,7 +232,7 @@ const steps: [string, () => Promise<void>][] = [
       await new Promise((resolve) => setTimeout(resolve, 300))
       assert(
         opened.length + closed.length === events,
-        'Switching pages publishes no events'
+        'Switching pages publishes no events',
       )
     },
   ],
@@ -221,13 +244,13 @@ const steps: [string, () => Promise<void>][] = [
       await until(() => closed.length > count, 'closed event')
       assert(
         closed.at(-1)?.page === url('panel.html?tab'),
-        `Closed page: ${closed.at(-1)?.page}`
+        `Closed page: ${closed.at(-1)?.page}`,
       )
       await panel.resetPage({ tabId })
       await panel.resetPage({ windowId })
       assert(
         (await panel.getPage({ tabId })) === url('panel.html?global#route'),
-        'Scoped pages removed'
+        'Scoped pages removed',
       )
     },
   ],
@@ -257,35 +280,35 @@ void (async () => {
     await panel.setPage('panel.html?global#route')
     assert(
       (await panel.getPage()) === url('panel.html?global#route'),
-      'Normalized page'
+      'Normalized page',
     )
     await panel.resetPage()
     assert((await panel.getPage()) === url('panel.html'), 'Reset page')
     await panel.setPage('panel.html?global#route')
     await rejects(
       () => panel.setPage('https://example.com'),
-      'INVALID_ARGUMENT'
+      'INVALID_ARGUMENT',
     )
     // Window and tab pages: tab > window > global.
     await panel.setPage('panel.html?window', { windowId })
     await panel.setPage('panel.html?tab', { tabId })
     assert(
       (await panel.getPage({ tabId })) === url('panel.html?tab'),
-      'Tab page'
+      'Tab page',
     )
     assert(
       (await panel.getPage({ windowId })) === url('panel.html?window'),
-      'Window page'
+      'Window page',
     )
     await panel.resetPage({ tabId })
     assert(
       (await panel.getPage({ tabId })) === url('panel.html?window'),
-      'Tab inherits the window page'
+      'Tab inherits the window page',
     )
     await panel.resetPage({ windowId })
     assert(
       (await panel.getPage({ tabId })) === url('panel.html?global#route'),
-      'Tab inherits the global page'
+      'Tab inherits the global page',
     )
     assert(!(await panel.isOpen({ windowId })), 'Initially closed')
     stopOpened = panel.onOpened((event) => opened.push(event))

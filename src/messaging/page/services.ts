@@ -1,38 +1,47 @@
 import type { Unsubscribe } from '../../internal/types'
 import type { PageBridge } from '../types'
 
-import { fail } from '../protocol'
+import { createMessagingError } from '../protocol'
 
 export interface PageService {
   request(data: unknown, emit: (value: unknown) => void): Promise<unknown>
   reset(): void
 }
+
 export const serviceHosts = new WeakMap<PageBridge, Map<string, PageService>>()
+
 export function registerService(
   bridge: PageBridge,
-  name: string,
-  service: PageService
+  serviceName: string,
+  service: PageService,
 ): Unsubscribe {
   const host = serviceHosts.get(bridge)
-  if (!host)
-    throw fail('ACCESS_DENIED', '有効な ISOLATED world のブリッジが必要です')
-  if (host.has(name))
-    throw fail(
-      'INVALID_ARGUMENT',
-      'このサービスはすでにページに公開されています'
+  if (!host) {
+    throw createMessagingError(
+      'ACCESS_DENIED',
+      '有効な ISOLATED world のブリッジが必要です',
     )
-  host.set(name, service)
+  }
+  if (host.has(serviceName)) {
+    throw createMessagingError(
+      'INVALID_ARGUMENT',
+      'このサービスはすでにページに公開されています',
+    )
+  }
+  host.set(serviceName, service)
   return () => {
-    if (host.get(name) === service) {
+    if (host.get(serviceName) === service) {
       service.reset()
-      host.delete(name)
+      host.delete(serviceName)
     }
   }
 }
+
 export interface ServiceClient {
   request(name: string, data: unknown): Promise<unknown>
   listen(name: string, callback: (value: unknown) => void): Unsubscribe
   reconnect(callback: () => void): Unsubscribe
   dispose(): void
 }
+
 export const serviceClients = new WeakMap<object, ServiceClient>()

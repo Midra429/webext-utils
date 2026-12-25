@@ -1,6 +1,6 @@
 import type { PageBridge } from '@midra/webext-utils/messaging'
 
-import { webextStorage } from '@midra/webext-utils/storage'
+import { createStorage } from '@midra/webext-utils/storage'
 
 type Schema = {
   'settings.theme': 'light' | 'dark'
@@ -10,16 +10,24 @@ type Schema = {
   'settingsExtra.theme': string
   'cache.lastTitle': string
 }
-const storage = webextStorage<Schema>()
+
+const storage = createStorage<Schema>()
 const theme: 'light' | 'dark' | undefined = await storage.get('settings.theme')
-// @ts-expect-error missing value must be considered
+const themeWithDefault: 'light' | 'dark' = await storage.get(
+  'settings.theme',
+  'light',
+)
+// @ts-expect-error missing value must be considered without defaultValue
 const unsafe: 'light' | 'dark' = await storage.get('settings.theme')
+// @ts-expect-error defaultValue must match schema type
+void storage.get('settings.theme', 123)
 // @ts-expect-error unknown key
-storage.get('missing')
+void storage.get('missing')
 // @ts-expect-error value must match the key
-storage.set('settings.notifications', 'yes')
+void storage.set('settings.notifications', 'yes')
 // @ts-expect-error undefined writes are forbidden
-storage.set('settings.theme', undefined)
+void storage.set('settings.theme', undefined)
+
 const pair = await storage.getMany([
   'settings.theme',
   'settings.notifications',
@@ -28,32 +36,56 @@ const t: 'light' | 'dark' | undefined = pair['settings.theme']
 const n: boolean | undefined = pair['settings.notifications']
 // @ts-expect-error keys preserve distinct value types
 const wrong: boolean | undefined = pair['settings.theme']
+
+const pairWithDefaults = await storage.getMany({
+  'settings.theme': 'light',
+  'settings.notifications': true,
+})
+const tDef: 'light' | 'dark' = pairWithDefaults['settings.theme']
+const nDef: boolean = pairWithDefaults['settings.notifications']
+declare const partialDefaults: Partial<{
+  'settings.theme': 'light' | 'dark'
+  'settings.notifications': boolean
+}>
+const partialResult = await storage.getMany(partialDefaults)
+const partialTheme: 'light' | 'dark' | undefined =
+  partialResult['settings.theme']
+// @ts-expect-error optional keys in defaults remain optional in the result
+const unsafePartialTheme: 'light' | 'dark' = partialResult['settings.theme']
+void [partialTheme, unsafePartialTheme]
+// @ts-expect-error getMany defaults reject excess keys
+void storage.getMany({ 'settings.theme': 'light', extra: 1 })
+// @ts-expect-error getMany defaults reject wrong value types
+void storage.getMany({ 'settings.theme': 123 })
+
 await storage.setMany({
   'settings.theme': 'dark',
   'settings.notifications': false,
 })
 // @ts-expect-error batch values preserve distinct types
-storage.setMany({ 'settings.theme': true })
+void storage.setMany({ 'settings.theme': true })
 // @ts-expect-error excess batch keys
-storage.setMany({ 'settings.theme': 'dark', extra: 1 })
+void storage.setMany({ 'settings.theme': 'dark', extra: 1 })
 const excess = { 'settings.theme': 'dark' as const, extra: 1 }
 // @ts-expect-error excess keys through a variable
-storage.setMany(excess)
+void storage.setMany(excess)
 // @ts-expect-error batch cannot write undefined
-storage.setMany({ 'settings.theme': undefined })
+void storage.setMany({ 'settings.theme': undefined })
+
 const settings = storage.namespace('settings')
 await settings.namespace('editor').set('fontSize', 16)
 await storage.namespace('settings.editor').set('fontSize', 18)
 // @ts-expect-error namespace only matches a dot boundary
-settings.get('Extra.theme')
+void settings.get('Extra.theme')
 // @ts-expect-error namespace cannot escape
-settings.get('cache.lastTitle')
+void settings.get('cache.lastTitle')
 // @ts-expect-error full keys are stripped
-settings.set('settings.theme', 'dark')
+void settings.set('settings.theme', 'dark')
 // @ts-expect-error unknown namespace
 storage.namespace('missing')
 // @ts-expect-error leaf is not a namespace
 storage.namespace('settings.theme')
+
 settings.watch('theme', (c) => {
   const old: 'light' | 'dark' | undefined = c.oldValue
   const next: 'light' | 'dark' | undefined = c.newValue
@@ -63,7 +95,8 @@ settings.watch('theme', (c) => {
 settings.watch('theme', (c: { newValue: number }) => {
   void c
 })
-settings.watchAll(['notifications', 'editor.fontSize'], (c) => {
+
+settings.watchMany(['notifications', 'editor.fontSize'], (c) => {
   if (c.key === 'notifications') {
     const value: boolean | undefined = c.newValue
     void value
@@ -72,6 +105,7 @@ settings.watchAll(['notifications', 'editor.fontSize'], (c) => {
     void value
   }
 })
+
 await settings.migrate({
   version: 1,
   steps: {
@@ -87,21 +121,23 @@ await settings.migrate({
     },
   },
 })
-webextStorage<Schema>({
+
+createStorage<Schema>({
   validate: {
     'settings.theme': (value): value is 'dark' | 'light' =>
       value === 'dark' || value === 'light',
   },
 })
 // @ts-expect-error validators are type guards for the corresponding value
-webextStorage<Schema>({ validate: { 'settings.theme': () => true } })
+createStorage<Schema>({ validate: { 'settings.theme': () => true } })
 const numberGuard = (v: unknown): v is number => typeof v === 'number'
 // @ts-expect-error the guarded type must match the schema
-webextStorage<Schema>({ validate: { 'settings.theme': numberGuard } })
+createStorage<Schema>({ validate: { 'settings.theme': numberGuard } })
 // @ts-expect-error schemas must be JSON
-webextStorage<{ callback: () => void }>()
+createStorage<{ callback: () => void }>()
 // @ts-expect-error invalid area
-webextStorage<Schema>({ area: 'managed' })
+createStorage<Schema>({ area: 'managed' })
+
 declare const bridge: PageBridge
 settings.exposeToPage(bridge, {
   read: ['theme'],
@@ -118,9 +154,8 @@ settings.exposeToPage(bridge, {
   // @ts-expect-error validator output type must match the schema
   validate: { theme: (v): v is number => typeof v === 'number' },
 })
-void [theme, unsafe, t, n, wrong]
 
-const subscription = settings.watchAll(
+const subscription = settings.watchMany(
   ['theme', 'notifications'],
   (change) => {
     if (change.key === 'theme') {
@@ -136,10 +171,11 @@ const subscription = settings.watchAll(
       const code: string = error.code
       void code
     },
-  }
+  },
 )
 const ready: Promise<void> = subscription.ready
 subscription()
+
 settings.watchAll((change) => {
   const key: string = change.key
   const value: unknown = change.newValue
@@ -150,5 +186,6 @@ settings.watchAll((change) => {
   void [key, value, unsafeKey, unsafeValue]
 })
 // @ts-expect-error selected keys must belong to this namespace
-settings.watchAll(['missing'], () => {})
-void ready
+settings.watchMany(['missing'], () => {})
+
+void [theme, themeWithDefault, unsafe, t, n, wrong, tDef, nDef, ready]

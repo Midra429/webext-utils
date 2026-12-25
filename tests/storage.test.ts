@@ -1,11 +1,15 @@
-import type { StorageArea, StorageClient } from '../src/storage'
+import type { MigrationDraft, StorageArea, StorageClient } from '../src/storage'
 
 import { describe, expect, test } from 'bun:test'
 
-import { webextStorage } from '../src/storage'
-import { createStorage } from '../src/storage/client'
+import { createStorage as createPublicStorage } from '../src/storage'
+import { createStorageClient as createStorage } from '../src/storage/client'
+import {
+  STORAGE_JOURNAL_KEY as JOURNAL,
+  STORAGE_META_KEY as META,
+  STORAGE_SYNC_JOURNAL_KEY as SYNC_JOURNAL,
+} from '../src/storage/keys'
 import { StorageRuntime } from '../src/storage/runtime'
-import { JOURNAL, META, SYNC_JOURNAL } from '../src/storage/utils'
 import { StorageNative } from './helpers/storage-native'
 
 type Schema = {
@@ -20,7 +24,7 @@ function setup(area: StorageArea = 'local', native = new StorageNative()) {
   const runtime = new StorageRuntime(
     native.env(),
     undefined,
-    () => native.locks.manager
+    () => native.locks.manager,
   )
   const storage = createStorage<Schema>({ area }, () => runtime)
   return { native, runtime, storage }
@@ -28,14 +32,15 @@ function setup(area: StorageArea = 'local', native = new StorageNative()) {
 const plan = {
   version: 3,
   steps: {
-    1: (draft: import('../src/storage').MigrationDraft) => {
+    1: (draft: MigrationDraft) => {
       draft.set('theme', 'light')
       draft.remove('obsolete')
     },
-    2: async (draft: import('../src/storage').MigrationDraft) => {
+    2: (draft: MigrationDraft) => {
       draft.set('language', 'ja')
+      return Promise.resolve()
     },
-    3: (draft: import('../src/storage').MigrationDraft) => {
+    3: (draft: MigrationDraft) => {
       draft.set('notifications', true)
     },
   },
@@ -48,7 +53,7 @@ describe('storage CRUD and watch', () => {
     }
     const storage = createStorage<Record<string, string>>(
       {},
-      () => runtime
+      () => runtime,
     ) as Loose
     for (const name of ['toString', 'valueOf', 'hasOwnProperty']) {
       await expect(storage.get(name)).rejects.toMatchObject({
@@ -75,7 +80,7 @@ describe('storage CRUD and watch', () => {
     const { runtime } = setup()
     const storage = createStorage<{ 'app.toString': string }>(
       {},
-      () => runtime
+      () => runtime,
     ).namespace('app')
     await storage.migrate({
       version: 1,
@@ -115,8 +120,8 @@ describe('storage CRUD and watch', () => {
       throw Error('must stay lazy')
     })
     storage.namespace('settings').namespace('editor')
-    webextStorage<Schema>({ bridge: { channel: 'public' } }).namespace(
-      'settings'
+    createPublicStorage<Schema>({ bridge: { channel: 'public' } }).namespace(
+      'settings',
     )
     expect(accesses).toBe(0)
   })
@@ -125,7 +130,7 @@ describe('storage CRUD and watch', () => {
       const { storage, native } = setup(area)
       expect(await storage.get('settings.theme')).toBeUndefined()
       expect(
-        await storage.getMany(['settings.theme', 'settings.language'] as const)
+        await storage.getMany(['settings.theme', 'settings.language'] as const),
       ).toEqual({ 'settings.theme': undefined, 'settings.language': undefined })
       await storage.setMany({
         'settings.theme': 'dark',
@@ -137,12 +142,12 @@ describe('storage CRUD and watch', () => {
       await storage.remove('settings.theme')
       expect(await storage.get('settings.language')).toBeUndefined()
       expect(
-        native.calls.some((c) => c.method === 'get' && c.arg === null)
+        native.calls.some((c) => c.method === 'get' && c.arg === null),
       ).toBe(false)
       expect(
         native.calls.some(
-          (c) => c.method === 'set' && Object.hasOwn(c.arg as object, JOURNAL)
-        )
+          (c) => c.method === 'set' && Object.hasOwn(c.arg as object, JOURNAL),
+        ),
       ).toBe(false)
     })
   test('nested namespace uses physical full keys and exact dot boundary', async () => {
@@ -183,7 +188,7 @@ describe('storage CRUD and watch', () => {
         code: 'SERIALIZATION_ERROR',
       })
     await expect(
-      raw.setMany({ 'settings.theme': 'light', 'bad..key': true })
+      raw.setMany({ 'settings.theme': 'light', 'bad..key': true }),
     ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
     expect(native.calls).toHaveLength(0)
   })
@@ -198,7 +203,7 @@ describe('storage CRUD and watch', () => {
           },
         },
       },
-      () => runtime
+      () => runtime,
     )
     native.data.local['settings.theme'] = 'legacy'
     await expect(storage.get('settings.theme')).rejects.toMatchObject({
@@ -207,13 +212,13 @@ describe('storage CRUD and watch', () => {
     native.data.local['settings.theme'] = 'broken'
     await expect(storage.get('settings.theme')).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
-      cause: expect.any(Error),
+      cause: expect.any(Error) as unknown,
     })
     await expect(
       storage.setMany({
         'settings.language': 'en',
         'settings.theme': 'wrong' as 'dark',
-      })
+      }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
     expect(native.data.local['settings.language']).toBeUndefined()
   })
@@ -234,13 +239,13 @@ describe('storage CRUD and watch', () => {
         x: { oldValue: { a: 1, b: 2 }, newValue: { b: 2, a: 1 } },
         [META]: { newValue: {} },
       },
-      'local'
+      'local',
     )
     native.emit({ 'settings.theme': { newValue: 'light' } }, 'sync')
     await storage.remove('settings.theme')
     expect(theme).toEqual([
-      { key: 'theme', oldValue: undefined, newValue: 'dark' },
-      { key: 'theme', oldValue: 'dark', newValue: undefined },
+      { oldValue: undefined, newValue: 'dark' },
+      { oldValue: 'dark', newValue: undefined },
     ])
     expect(all).toHaveLength(2)
     stop()
@@ -256,7 +261,7 @@ describe('storage CRUD and watch', () => {
     }
     await expect(storage.set('settings.theme', 'dark')).rejects.toMatchObject({
       code: 'QUOTA_EXCEEDED',
-      cause: expect.any(Error),
+      cause: expect.any(Error) as unknown,
     })
     native.failure = () => {
       throw Error('Permission denied')
@@ -268,13 +273,13 @@ describe('storage CRUD and watch', () => {
     const withoutLocks = new StorageRuntime(
       native.env(),
       undefined,
-      () => undefined
+      () => undefined,
     )
     await expect(
       createStorage<Schema>({}, () => withoutLocks).migrate({
         version: 0,
         steps: {},
-      })
+      }),
     ).rejects.toMatchObject({ code: 'UNSUPPORTED_OPERATION' })
     runtime.env.method = () => undefined
     await expect(storage.get('settings.theme')).rejects.toMatchObject({
@@ -282,9 +287,49 @@ describe('storage CRUD and watch', () => {
     })
     await expect(
       createStorage<Schema>({ area: 'session' }, () => runtime).get(
-        'settings.theme'
-      )
+        'settings.theme',
+      ),
     ).rejects.toMatchObject({ code: 'UNSUPPORTED_OPERATION' })
+  })
+  test('get and getMany default values return isolated clones and never mask validation errors', async () => {
+    const { runtime, native } = setup()
+    type ObjSchema = {
+      'settings.theme': 'light' | 'dark'
+      'settings.prefs': { nested: number[] }
+    }
+    const store = createStorage<ObjSchema>(
+      {
+        validate: {
+          'settings.theme': (v): v is 'light' | 'dark' =>
+            v === 'light' || v === 'dark',
+        },
+      },
+      () => runtime,
+    ).namespace('settings')
+    const defaultPrefs = { nested: [1, 2] }
+    const first = await store.get('prefs', defaultPrefs)
+    expect(first).toEqual({ nested: [1, 2] })
+    first.nested.push(3)
+    expect(defaultPrefs.nested).toEqual([1, 2])
+    expect(await store.get('prefs', defaultPrefs)).toEqual({ nested: [1, 2] })
+    await store.set('theme', 'dark')
+    expect(
+      await store.getMany({ theme: 'light', prefs: defaultPrefs }),
+    ).toEqual({ theme: 'dark', prefs: { nested: [1, 2] } })
+    native.data.local['settings.theme'] = 'invalid'
+    await expect(store.get('theme', 'light')).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    })
+    delete native.data.local['settings.theme']
+    await expect(
+      store.get('theme', 'invalid' as 'light'),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(
+      store.getMany({ theme: 'invalid' as 'light' }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    expect(() => store.watch('theme', null as never)).toThrow(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    )
   })
 })
 describe('storage migrations and recovery', () => {
@@ -300,7 +345,7 @@ describe('storage migrations and recovery', () => {
       expect(
         await storage
           .namespace('settings')
-          .getMany(['theme', 'language', 'notifications'])
+          .getMany(['theme', 'language', 'notifications']),
       ).toEqual({ theme: 'light', language: 'ja', notifications: true })
       expect(native.data.local['settings.obsolete']).toBeUndefined()
       expect(native.data.local[JOURNAL]).toBeUndefined()
@@ -314,22 +359,22 @@ describe('storage migrations and recovery', () => {
   test('missing steps, negative version, future schema and overlapping namespaces', async () => {
     const { storage, native } = setup()
     await expect(
-      storage.migrate({ version: 2, steps: { 2: () => {} } })
+      storage.migrate({ version: 2, steps: { 2: () => {} } }),
     ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
     await expect(
-      storage.migrate({ version: -1, steps: {} })
+      storage.migrate({ version: -1, steps: {} }),
     ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
     await storage.namespace('settings').migrate(plan)
     await expect(
-      storage.namespace('settings').migrate({ version: 2, steps: {} })
+      storage.namespace('settings').migrate({ version: 2, steps: {} }),
     ).rejects.toMatchObject({ code: 'SCHEMA_TOO_NEW' })
     await expect(
-      storage.migrate({ version: 1, steps: { 1: () => {} } })
+      storage.migrate({ version: 1, steps: { 1: () => {} } }),
     ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
     await expect(
       storage
         .namespace('settings.editor')
-        .migrate({ version: 1, steps: { 1: () => {} } })
+        .migrate({ version: 1, steps: { 1: () => {} } }),
     ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
     await storage
       .namespace('cache')
@@ -348,18 +393,18 @@ describe('storage migrations and recovery', () => {
             throw Error('injected')
           },
         },
-      })
+      }),
     ).rejects.toMatchObject({
       code: 'MIGRATION_FAILED',
       details: { step: 2 },
-      cause: expect.any(Error),
+      cause: expect.any(Error) as unknown,
     })
     expect(native.data.local).toEqual({ 'settings.theme': 'dark' })
   })
   test('draft clone isolation, closed draft and public reentry', async () => {
     const { native, storage } = setup()
     native.data.local['settings.old'] = { x: 1 }
-    let captured: import('../src/storage').MigrationDraft | undefined
+    let captured: MigrationDraft | undefined
     await expect(
       storage.namespace('settings').migrate({
         version: 1,
@@ -372,9 +417,9 @@ describe('storage migrations and recovery', () => {
             await storage.get('settings.theme')
           },
         },
-      })
+      }),
     ).rejects.toMatchObject({ code: 'MIGRATION_FAILED' })
-    expect(() => captured!.set('theme', 'dark')).toThrow()
+    expect(() => captured?.set('theme', 'dark')).toThrow()
     expect(native.data.local['settings.old']).toEqual({ x: 1 })
   })
   test('two independent contexts serialize migrations and CRUD on the same area lock', async () => {
@@ -392,7 +437,7 @@ describe('storage migrations and recovery', () => {
     const migration = {
       version: 1,
       steps: {
-        1: async (d: import('../src/storage').MigrationDraft) => {
+        1: async (d: MigrationDraft) => {
           steps++
           entered()
           await barrier
@@ -467,12 +512,12 @@ describe('storage migrations and recovery', () => {
               d.remove('obsolete')
             },
           },
-        })
+        }),
       ).rejects.toMatchObject({ code: 'NATIVE_ERROR' })
       expect(tripped).toBe(true)
       native.failure = undefined
       expect(await storage.get('settings.theme')).toBe(
-        journalWritten ? 'light' : undefined
+        journalWritten ? 'light' : undefined,
       )
       expect(native.data.local[JOURNAL]).toBeUndefined()
       if (journalWritten)
@@ -503,14 +548,14 @@ describe('storage migrations and recovery', () => {
         throw Error('QUOTA_BYTES exceeded')
     }
     await expect(
-      storage.namespace('settings').migrate(plan)
+      storage.namespace('settings').migrate(plan),
     ).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
     expect(native.data.local).toEqual({})
   })
   test('sync explicitly opts in, keeps journal local, and refuses simulated remote conflicts', async () => {
     const { native, storage } = setup('sync')
     await expect(
-      storage.namespace('settings').migrate(plan)
+      storage.namespace('settings').migrate(plan),
     ).rejects.toMatchObject({ code: 'UNSUPPORTED_OPERATION' })
     native.failure = (area, method, arg) => {
       if (
@@ -523,7 +568,7 @@ describe('storage migrations and recovery', () => {
     await expect(
       storage
         .namespace('settings')
-        .migrate({ ...plan, allowNonAtomicSync: true })
+        .migrate({ ...plan, allowNonAtomicSync: true }),
     ).rejects.toThrow()
     expect(native.data.local[SYNC_JOURNAL]).toBeDefined()
     expect(native.data.sync[JOURNAL]).toBeUndefined()
@@ -552,7 +597,7 @@ describe('storage recovery boundaries', () => {
         throw Error('stopped before version')
     }
     await expect(
-      s.storage.namespace('settings').migrate(plan)
+      s.storage.namespace('settings').migrate(plan),
     ).rejects.toMatchObject({ code: 'NATIVE_ERROR' })
     s.native.failure = undefined
     const fresh = setup('session', s.native)
@@ -567,7 +612,7 @@ describe('storage recovery boundaries', () => {
         throw Error('stopped at cleanup')
     }
     await expect(
-      s.storage.namespace('settings').migrate(plan)
+      s.storage.namespace('settings').migrate(plan),
     ).rejects.toThrow()
     s.native.failure = undefined
     s.native.data.local['settings.theme'] = 'dark'
@@ -602,7 +647,7 @@ describe('storage recovery boundaries', () => {
     await expect(
       s.storage
         .namespace('settings')
-        .migrate({ ...plan, allowNonAtomicSync: true })
+        .migrate({ ...plan, allowNonAtomicSync: true }),
     ).rejects.toMatchObject({ code: 'MIGRATION_CONFLICT' })
     expect(s.native.data.sync[META]).toEqual({ settings: 10 })
     expect(s.native.data.local[SYNC_JOURNAL]).toBeDefined()
@@ -623,25 +668,25 @@ describe('storage recovery boundaries', () => {
     delete s.native.data.local[JOURNAL]
     s.native.data.local[META] = { settings: -1 }
     await expect(
-      s.storage.namespace('settings').migrate(plan)
+      s.storage.namespace('settings').migrate(plan),
     ).rejects.toMatchObject({ code: 'MIGRATION_CONFLICT' })
   })
 })
 
 describe('final review storage regressions', () => {
-  test('selected watchAll keys exclude other schemas and legacy/nested keys; unselected keys are unknown', async () => {
+  test('selected watchMany keys exclude other schemas and legacy/nested keys; watchAll keys are unknown', async () => {
     const { runtime, native } = setup()
     const themes = createStorage<{ 'settings.theme': string }>(
       {},
-      () => runtime
+      () => runtime,
     ).namespace('settings')
     const counts = createStorage<{ 'settings.count': number }>(
       {},
-      () => runtime
+      () => runtime,
     ).namespace('settings')
     const selected: unknown[] = [],
       all: unknown[] = []
-    const stop = themes.watchAll(['theme'], (c) => selected.push(c))
+    const stop = themes.watchMany(['theme'], (c) => selected.push(c))
     const stopAll = themes.watchAll((c) => all.push(c))
     await Promise.all([stop.ready, stopAll.ready])
     await counts.set('count', 42)
@@ -651,7 +696,7 @@ describe('final review storage regressions', () => {
         'settings.editor.size': { newValue: 16 },
         'settingsExtra.theme': { newValue: 'outside' },
       },
-      'local'
+      'local',
     )
     await themes.set('theme', 'dark')
     expect(selected).toEqual([
@@ -672,7 +717,7 @@ describe('final review storage regressions', () => {
       const { runtime, native } = setup(area)
       const store = createStorage<{ a: string; b: string; c: string }>(
         { area },
-        () => runtime
+        () => runtime,
       )
       await store.set('a', 'a'.repeat(600000))
       await store.set('b', 'b'.repeat(600000))
@@ -700,10 +745,10 @@ describe('final review storage regressions', () => {
               d.set('c', 'c'.repeat(600000))
             },
           },
-        })
+        }),
       ).rejects.toMatchObject({ code: 'NATIVE_ERROR' })
       expect(JSON.stringify(native.data[area][JOURNAL]).length).toBeGreaterThan(
-        1048576
+        1048576,
       )
       expect(native.data[area].a).toBe(before.a)
       expect(native.data[area][META]).toEqual({ '': 1 })
@@ -711,7 +756,7 @@ describe('final review storage regressions', () => {
       const fresh = setup(area, native)
       const recovered = createStorage<{ a: string; b: string; c: string }>(
         { area },
-        () => fresh.runtime
+        () => fresh.runtime,
       )
       expect((await recovered.get('a'))?.length).toBe(600000)
       expect((await recovered.get('a'))?.startsWith('x')).toBe(true)
@@ -738,13 +783,13 @@ describe('final review storage regressions', () => {
         const method = env.method
         env.method = (...path) =>
           path.join('.') === 'permissions.contains'
-            ? async () => true
+            ? () => Promise.resolve(true)
             : method(...path)
       }
       const runtime = new StorageRuntime(
         env,
         undefined,
-        () => native.locks.manager
+        () => native.locks.manager,
       )
       const store = createStorage<Record<string, string>>({}, () => runtime)
       const count = policy === 'raised' ? 12 : 19
@@ -762,7 +807,7 @@ describe('final review storage regressions', () => {
       })
       expect(native.data.local[META]).toEqual({ '': 1 })
       expect(await store.get('key0')).toBe(
-        (policy === 'raised' ? 'b' : 'a').repeat(600000)
+        (policy === 'raised' ? 'b' : 'a').repeat(600000),
       )
     })
   }
@@ -780,14 +825,14 @@ describe('final review storage regressions', () => {
             for (let i = 0; i < 9; i++) d.set(`key${i}`, 'b'.repeat(600000))
           },
         },
-      })
+      }),
     ).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
     expect(native.data.local).toEqual(snapshot)
     expect(native.calls.slice(calls).some((c) => c.method !== 'get')).toBe(
-      false
+      false,
     )
     await expect(
-      store.set('tooLarge', 'x'.repeat(1048577))
+      store.set('tooLarge', 'x'.repeat(1048577)),
     ).rejects.toMatchObject({ code: 'SERIALIZATION_ERROR' })
   })
 })

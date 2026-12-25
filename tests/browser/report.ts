@@ -7,7 +7,7 @@ export const testOrigin = TEST_ORIGIN
 export async function report(
   name: string,
   run: () => Promise<ContextInfo> | ContextInfo,
-  expected: ContextInfo['kind']
+  expected: ContextInfo['kind'],
 ): Promise<void> {
   try {
     const info = await run()

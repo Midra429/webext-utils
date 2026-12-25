@@ -1,35 +1,57 @@
 import type { PopoutHandle } from '../../src/popout'
 
-import { webextContext } from '../../src/context'
-import { nativeMethod, object } from '../../src/internal/browser'
+import { registerContext } from '../../src/context'
+import {
+  asRecord as object,
+  getNativeMethod as nativeMethod,
+} from '../../src/internal/browser'
 import {
   POPOUT_KEY_PREFIX,
   POPOUT_PARAM,
 } from '../../src/internal/popout-record'
-import { webextMessaging } from '../../src/messaging'
-import { webextPopout } from '../../src/popout'
+import { startMessagingBackground } from '../../src/messaging'
+import {
+  closePopout,
+  getPopout,
+  openPopout,
+  startPopoutBackground,
+} from '../../src/popout'
 import { PopoutManager } from '../../src/popout/manager'
-import { webextStorage } from '../../src/storage'
+import { startStorageBackground } from '../../src/storage'
+
+const webextPopout = {
+  open: openPopout,
+  get: getPopout,
+  close: closePopout,
+  startBackground: startPopoutBackground,
+}
 
 declare const TEST_ORIGIN: string
-webextContext.register({ kind: 'background' })
-webextMessaging.startBackground()
-webextPopout.startBackground()
-webextStorage.startBackground()
+registerContext({ kind: 'background' })
+startMessagingBackground()
+startPopoutBackground()
+startStorageBackground()
 const reports: Record<string, unknown>[] = []
 const epoch = crypto.randomUUID()
 const contentReady = new Set<number>()
-nativeMethod('runtime', 'onMessage', 'addListener')!(
-  (value: unknown, sender: unknown, reply: (value: unknown) => void) => {
-    const v = object(value)
-    if (v?.fixture === 'popout-view') reports.push(v)
-    if (v?.fixture === 'epoch') reply(epoch)
-    if (v?.fixture === 'content-ready')
-      contentReady.add(object(object(sender)?.tab)?.id as number)
-  }
-)
+function requireMethod(...path: string[]): (...args: unknown[]) => unknown {
+  const method = nativeMethod(...path)
+  if (!method) throw Error(`Missing native method: ${path.join('.')}`)
+  return method
+}
+requireMethod(
+  'runtime',
+  'onMessage',
+  'addListener',
+)((value: unknown, sender: unknown, reply: (value: unknown) => void) => {
+  const v = object(value)
+  if (v?.fixture === 'popout-view') reports.push(v)
+  if (v?.fixture === 'epoch') reply(epoch)
+  if (v?.fixture === 'content-ready')
+    contentReady.add(object(object(sender)?.tab)?.id as number)
+})
 const call = async (path: string[], ...args: unknown[]) =>
-  (await nativeMethod(...path)!(...args)) as Record<string, unknown>
+  (await requireMethod(...path)(...args)) as Record<string, unknown>
 function assert(value: unknown, message = 'Assertion failed'): asserts value {
   if (!value) throw Error(message)
 }
@@ -90,12 +112,12 @@ async function run() {
     assert(first.page.endsWith('/ui.html?mode=override#route'))
     assert(
       first.associatedTabId === associated &&
-        first.sourceTarget?.tabId === source
+        first.sourceTarget?.tabId === source,
     )
-    assert(first.bounds.width! > 0 && first.bounds.height! > 0)
+    assert((first.bounds.width ?? 0) > 0 && (first.bounds.height ?? 0) > 0)
     assert(
-      (await nativeMethod('action', 'getPopup')!({ tabId: source })) ===
-        first.page
+      (await requireMethod('action', 'getPopup')({ tabId: source })) ===
+        first.page,
     )
     // A window is resolved to its active tab in every browser.
     await call(['tabs', 'update'], source, { active: true })
@@ -103,7 +125,10 @@ async function run() {
       source: 'popup',
       sourceTarget: { windowId: b.windowId as number },
     })
-    const expected = await nativeMethod('action', 'getPopup')!({
+    const expected = await requireMethod(
+      'action',
+      'getPopup',
+    )({
       tabId: source,
     })
     assert(windowSource.page === expected)
@@ -112,13 +137,13 @@ async function run() {
   })
   await test('same HTML self identity and getCurrent via internal RPC', async () => {
     const report = await wait(() =>
-      reports.find((r) => r.windowId === first.windowId)
+      reports.find((r) => r.windowId === first.windowId),
     )
     assert(
       report.current === first.windowId &&
         report.kind === 'popout' &&
         report.echo === 'hello:isolated',
-      JSON.stringify(report)
+      JSON.stringify(report),
     )
   })
   await test('concurrent reuse and explicit duplicate windows', async () => {
@@ -148,27 +173,30 @@ async function run() {
     panel = await webextPopout.open({ source: 'side-panel' })
     assert(panel.page.endsWith('/panel.html'))
     const report = await wait(() =>
-      reports.find((r) => r.windowId === panel.windowId)
+      reports.find((r) => r.windowId === panel.windowId),
     )
     assert(report.kind === 'popout' && report.current === panel.windowId)
     assert(!(await panel.tabExists()))
   })
   await test('reload restores identity from session', async () => {
-    const report = reports.find((r) => r.windowId === first.windowId)!
+    const report = reports.find((r) => r.windowId === first.windowId)
+    assert(report)
     reports.splice(reports.indexOf(report), 1)
     await call(['tabs', 'reload'], report.tabId)
     const restored = await wait(() =>
-      reports.find((r) => r.windowId === first.windowId)
+      reports.find((r) => r.windowId === first.windowId),
     )
     assert(restored.kind === 'popout' && restored.current === first.windowId)
   })
   await test('fresh manager restores ready and interrupted pending records', async () => {
     const saved = await call(['storage', 'session', 'get'], null)
-    const [key, record] = Object.entries(saved).find(
+    const entry = Object.entries(saved).find(
       ([k, v]) =>
         k.startsWith(POPOUT_KEY_PREFIX) &&
-        object(v)?.windowId === panel.windowId
-    )!
+        object(v)?.windowId === panel.windowId,
+    )
+    assert(entry)
+    const [key, record] = entry
     const pending: Record<string, unknown> = {
       ...object(record),
       status: 'pending',
@@ -184,12 +212,16 @@ async function run() {
     const live = await call(['windows', 'get'], first.windowId, {
       populate: true,
     })
-    const url = (live.tabs as { url: string }[])[0]!.url
-    const copy = await call(['tabs', 'create'], { url, active: false })
+    const [firstTab] = live.tabs as { url: string }[]
+    assert(firstTab)
+    const copy = await call(['tabs', 'create'], {
+      url: firstTab.url,
+      active: false,
+    })
     const report = await wait(() => reports.find((r) => r.tabId === copy.id))
     assert(
       report.current === null && report.kind === 'unknown',
-      JSON.stringify(report)
+      JSON.stringify(report),
     )
     await call(['tabs', 'remove'], copy.id)
   })
@@ -219,17 +251,18 @@ async function run() {
     const own = await call(['windows', 'get'], panel.windowId, {
       populate: true,
     })
-    const tab = (own.tabs as { id: number }[])[0]!
+    const [tab] = own.tabs as { id: number }[]
+    assert(tab)
     await call(['tabs', 'update'], tab.id, {
-      url: nativeMethod('runtime', 'getURL')!('other.html'),
+      url: requireMethod('runtime', 'getURL')('other.html'),
     })
     await wait(() =>
-      reports.find((r) => r.tabId === tab.id && r.current === null)
+      reports.find((r) => r.tabId === tab.id && r.current === null),
     )
     assert((await webextPopout.get(panel.windowId)) === undefined)
     await webextPopout.close(panel.windowId)
     assert(
-      (await call(['windows', 'get'], panel.windowId)).id === panel.windowId
+      (await call(['windows', 'get'], panel.windowId)).id === panel.windowId,
     )
     await call(['windows', 'remove'], panel.windowId)
   })
@@ -265,7 +298,7 @@ async function run() {
         active: false,
       })
       await wait(() =>
-        contentReady.has(restartTab.id as number) ? true : undefined
+        contentReady.has(restartTab.id as number) ? true : undefined,
       )
       const restart = await webextPopout.open({
         source: 'popup',

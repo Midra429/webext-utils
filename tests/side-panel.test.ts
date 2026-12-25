@@ -1,6 +1,32 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 
-import { webextSidePanel as panel } from '../src/side-panel'
+import {
+  closeSidePanel,
+  getSidePanelPage,
+  isSidePanelOpen,
+  onSidePanelClosed,
+  onSidePanelOpened,
+  openSidePanel,
+  registerSidePanelPage,
+  resetSidePanelPage,
+  setSidePanelPage,
+  startSidePanelBackground,
+  toggleSidePanel,
+} from '../src/side-panel'
+
+const panel = {
+  open: openSidePanel,
+  close: closeSidePanel,
+  toggle: toggleSidePanel,
+  isOpen: isSidePanelOpen,
+  setPage: setSidePanelPage,
+  getPage: getSidePanelPage,
+  resetPage: resetSidePanelPage,
+  registerPanel: registerSidePanelPage,
+  onOpened: onSidePanelOpened,
+  onClosed: onSidePanelClosed,
+  startBackground: startSidePanelBackground,
+}
 
 type Kind = 'chrome' | 'firefox'
 type Listener = (...args: unknown[]) => unknown
@@ -12,7 +38,7 @@ function global(name: string, value: unknown) {
   restores.push(() =>
     descriptor
       ? Object.defineProperty(globalThis, name, descriptor)
-      : Reflect.deleteProperty(globalThis, name)
+      : Reflect.deleteProperty(globalThis, name),
   )
 }
 afterEach(() => {
@@ -85,28 +111,34 @@ function fixture(kind: Kind, options: { focused?: number } = {}) {
     id: 'self',
     getURL: (path: string) => root + path,
     getManifest: () => manifest,
-    sendMessage: async (message: { type?: string; windowId?: number }) => {
+    sendMessage: (message: {
+      type?: string
+      windowId?: number
+    }): Promise<boolean | undefined> => {
       // Models a panel page that called registerPanel() in each open window.
       if (message.type === 'query')
-        return message.windowId !== undefined && open.has(message.windowId)
-      if (message.type === 'probe') return
+        return Promise.resolve(
+          message.windowId !== undefined && open.has(message.windowId),
+        )
+      if (message.type === 'probe') return Promise.resolve(undefined)
       // A panel reports its page to the Background (another context).
       if (message.type === 'present') {
         onMessage.emit(message, { id: 'self', url: `${root}panel.html` })
-        return
+        return Promise.resolve(undefined)
       }
       sent.push(message)
+      return Promise.resolve(undefined)
     },
     onMessage: onMessage.api,
     onConnect: onConnect.api,
     connect,
-    getContexts: async (filter: { windowIds?: number[] }) => {
+    getContexts: (filter: { windowIds?: number[] }) => {
       calls.push(`getContexts:${JSON.stringify(filter)}`)
-      return (
+      return Promise.resolve(
         [...open]
           .filter((id) => !filter.windowIds || filter.windowIds.includes(id))
           // Chrome reports side panel contexts without their window.
-          .map(() => ({ contextType: 'SIDE_PANEL', windowId: -1 }))
+          .map(() => ({ contextType: 'SIDE_PANEL', windowId: -1 })),
       )
     },
   }
@@ -123,12 +155,14 @@ function fixture(kind: Kind, options: { focused?: number } = {}) {
   const onTabRemoved = event()
   const onWindowRemoved = event()
   const tabsApi = {
-    query: async ({ windowId }: { windowId: number }) =>
-      [...tabs.values()].filter((t) => t.active && t.windowId === windowId),
-    get: async (id: number) => {
+    query: ({ windowId }: { windowId: number }) =>
+      Promise.resolve(
+        [...tabs.values()].filter((t) => t.active && t.windowId === windowId),
+      ),
+    get: (id: number) => {
       const tab = tabs.get(id)
-      if (!tab) throw new Error(`No tab with id: ${id}.`)
-      return tab
+      if (!tab) return Promise.reject(new Error(`No tab with id: ${id}.`))
+      return Promise.resolve(tab)
     },
     onActivated: onActivated.api,
     onRemoved: onTabRemoved.api,
@@ -136,74 +170,87 @@ function fixture(kind: Kind, options: { focused?: number } = {}) {
   const sessionData: Record<string, unknown> = {}
   const onStorageChanged = event()
   const sessionApi = {
-    get: async (keys: string[]) =>
-      Object.fromEntries(
-        keys.filter((k) => k in sessionData).map((k) => [k, sessionData[k]])
+    get: (keys: string[]) =>
+      Promise.resolve(
+        Object.fromEntries(
+          keys.filter((k) => k in sessionData).map((k) => [k, sessionData[k]]),
+        ),
       ),
-    set: async (items: Record<string, unknown>) => {
+    set: (items: Record<string, unknown>) => {
       const changes: Record<string, unknown> = {}
       for (const [k, v] of Object.entries(items)) {
         changes[k] = { oldValue: sessionData[k], newValue: v }
         sessionData[k] = v
       }
       onStorageChanged.emit(changes, 'session')
+      return Promise.resolve()
     },
-    remove: async (key: string) => {
-      if (!(key in sessionData)) return
+    remove: (key: string) => {
+      if (!(key in sessionData)) return Promise.resolve()
       const oldValue = sessionData[key]
       delete sessionData[key]
       onStorageChanged.emit({ [key]: { oldValue } }, 'session')
+      return Promise.resolve()
     },
   }
   const replaced: string[] = []
   const windows = {
-    getLastFocused: async () => {
+    getLastFocused: () => {
       calls.push('getLastFocused')
-      return { id: focused }
+      return Promise.resolve({ id: focused })
     },
-    getCurrent: async () => ({ id: focused }),
+    getCurrent: () => Promise.resolve({ id: focused }),
     onRemoved: onWindowRemoved.api,
   }
   const chromePanel = {
-    open: async ({ windowId }: { windowId: number }) => {
+    open: ({ windowId }: { windowId: number }) => {
       calls.push(`open:${windowId}`)
       if (!open.has(windowId)) {
         open.add(windowId)
         nativeOpened.emit({ windowId, path: page || 'panel.html' })
       }
+      return Promise.resolve()
     },
-    close: async ({ windowId }: { windowId: number }) => {
+    close: ({ windowId }: { windowId: number }) => {
       calls.push(`close:${windowId}`)
       if (open.delete(windowId))
         nativeClosed.emit({ windowId, path: page || 'panel.html' })
+      return Promise.resolve()
     },
-    setOptions: async (value: { path: string; enabled: boolean }) => {
+    setOptions: (value: { path: string; enabled: boolean }) => {
       calls.push(`setOptions:${JSON.stringify(value)}`)
       page = value.path
+      return Promise.resolve()
     },
-    getOptions: async () => ({ path: page || 'panel.html', enabled: true }),
+    getOptions: () =>
+      Promise.resolve({ path: page || 'panel.html', enabled: true }),
     onOpened: nativeOpened.api,
     onClosed: nativeClosed.api,
   }
   const sidebar = {
-    open: async () => {
+    open: () => {
       calls.push(`open:${focused}`)
       open.add(focused)
+      return Promise.resolve()
     },
-    close: async () => {
+    close: () => {
       calls.push(`close:${focused}`)
       open.delete(focused)
+      return Promise.resolve()
     },
-    toggle: async () => {
+    toggle: () => {
       calls.push(`toggle:${focused}`)
       if (!open.delete(focused)) open.add(focused)
+      return Promise.resolve()
     },
-    isOpen: async ({ windowId }: { windowId: number }) => open.has(windowId),
-    setPanel: async ({ panel }: { panel: string | null }) => {
+    isOpen: ({ windowId }: { windowId: number }) =>
+      Promise.resolve(open.has(windowId)),
+    setPanel: ({ panel }: { panel: string | null }) => {
       calls.push(`setPanel:${panel}`)
       page = panel ?? ''
+      return Promise.resolve()
     },
-    getPanel: async () => page || `${root}panel.html`,
+    getPanel: () => Promise.resolve(page || `${root}panel.html`),
   }
   const api = {
     runtime,
@@ -234,7 +281,8 @@ function fixture(kind: Kind, options: { focused?: number } = {}) {
     onWindowRemoved,
     /** Makes a tab active in its window. */
     activate(tabId: number) {
-      const tab = tabs.get(tabId)!
+      const tab = tabs.get(tabId)
+      if (!tab) throw new Error(`Missing tab: ${tabId}`)
       for (const other of tabs.values())
         if (other.windowId === tab.windowId) other.active = other === tab
       onActivated.emit({ tabId, windowId: tab.windowId })
@@ -313,7 +361,7 @@ describe.each(kinds)('%s', (kind) => {
     expect(Object.keys(f.sessionData)).toEqual([])
     for (const target of [{ tabId: 1, windowId: 9 }, { tabId: -1 }, {}])
       await expect(
-        panel.setPage('x.html', target as { tabId: number })
+        panel.setPage('x.html', target as { tabId: number }),
       ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
     await expect(panel.getPage({ tabId: 99 })).rejects.toMatchObject({
       code: 'TAB_NOT_FOUND',
@@ -416,7 +464,7 @@ describe.each(kinds)('%s', (kind) => {
       null,
     ])
       await expect(
-        panel.open(options as { windowId: number })
+        panel.open(options as { windowId: number }),
       ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
     expect(f.calls).toEqual([])
   })
@@ -424,12 +472,14 @@ describe.each(kinds)('%s', (kind) => {
   test('native failures are classified', async () => {
     const f = fixture(kind)
     const api = f.api as unknown as Record<string, Record<string, unknown>>
-    const target = api[kind === 'chrome' ? 'sidePanel' : 'sidebarAction']!
-    target.open = async () => {
-      throw new Error(
-        'sidePanel.open() may only be called in response to a user gesture.'
+    const target = api[kind === 'chrome' ? 'sidePanel' : 'sidebarAction']
+    if (!target) throw new Error('Missing native side panel API')
+    target.open = () =>
+      Promise.reject(
+        new Error(
+          'sidePanel.open() may only be called in response to a user gesture.',
+        ),
       )
-    }
     await expect(panel.open({ windowId: 9 })).rejects.toMatchObject({
       code: 'USER_GESTURE_REQUIRED',
       operation: 'sidePanel.open',
@@ -442,10 +492,10 @@ describe.each(kinds)('%s', (kind) => {
     const stopBackground = panel.startBackground()
     const events: string[] = []
     const stopOpened = panel.onOpened((e) =>
-      events.push(`opened:${e.windowId}:${e.page}`)
+      events.push(`opened:${e.windowId}:${e.page}`),
     )
     const stopClosed = panel.onClosed((e) =>
-      events.push(`closed:${e.windowId}:${e.page}`)
+      events.push(`closed:${e.windowId}:${e.page}`),
     )
     // The user opens the panel and the panel page loads.
     await panel.open({ windowId: 9 })
@@ -494,14 +544,14 @@ describe.each(kinds)('%s', (kind) => {
     })
     f.onMessage.emit(
       { ...message, windowId: -1 },
-      { id: 'self', url: `${f.root}x.html` }
+      { id: 'self', url: `${f.root}x.html` },
     )
     f.onMessage.emit(
       { ...message, page: 'https://example.com/' },
       {
         id: 'self',
         url: `${f.root}x.html`,
-      }
+      },
     )
     expect(events).toEqual([{ windowId: 3, page: `${f.root}panel.html` }])
     stop()
@@ -512,7 +562,7 @@ describe.each(kinds)('%s', (kind) => {
     const f = fixture(kind)
     f.background()
     expect(() =>
-      panel.startBackground({ openOnActionClick: 'yes' } as never)
+      panel.startBackground({ openOnActionClick: 'yes' } as never),
     ).toThrow()
     const stop = panel.startBackground({ openOnActionClick: true })
     expect(() => panel.startBackground()).toThrow()
@@ -535,7 +585,7 @@ describe.each(kinds)('%s', (kind) => {
     const f = fixture(kind)
     f.page('popup.html')
     expect(() => panel.startBackground()).toThrow(
-      expect.objectContaining({ code: 'CONTEXT_UNAVAILABLE' })
+      expect.objectContaining({ code: 'CONTEXT_UNAVAILABLE' }),
     )
   })
 })
@@ -545,11 +595,12 @@ describe('chrome', () => {
     const f = fixture('chrome')
     await panel.open({ windowId: 9 })
     // No panel page answered: the window cannot be confirmed.
-    f.api.runtime.sendMessage = async () => {
-      throw new Error(
-        'Could not establish connection. Receiving end does not exist.'
+    f.api.runtime.sendMessage = () =>
+      Promise.reject(
+        new Error(
+          'Could not establish connection. Receiving end does not exist.',
+        ),
       )
-    }
     expect(await panel.isOpen({ windowId: 9 })).toBe(false)
     // Inside the registered panel itself, no message is needed.
     f.page('panel.html')
@@ -568,7 +619,7 @@ describe('chrome', () => {
         windowId: 9,
         page: `${f.root}${page}`,
       },
-      { id: 'self', url: `${f.root}${page}` }
+      { id: 'self', url: `${f.root}${page}` },
     )
 
   test('a restarted Background still publishes closed for a panel that reported itself', async () => {
@@ -604,7 +655,7 @@ describe('chrome', () => {
     const stopBackground = panel.startBackground()
     const events: string[] = []
     const stop = panel.onClosed((e) =>
-      events.push(`closed:${e.windowId}:${e.page}`)
+      events.push(`closed:${e.windowId}:${e.page}`),
     )
     await panel.close({ windowId: 9 })
     await tick()
@@ -641,6 +692,22 @@ describe('chrome', () => {
     expect(events).toEqual([])
     for (const stop of stops) stop()
     stopBackground()
+  })
+
+  test('stopping Background while opened page is resolving suppresses late opened event', async () => {
+    const f = fixture('chrome')
+    f.background()
+    const stopBackground = panel.startBackground()
+    const events: string[] = []
+    const stopOpened = panel.onOpened((e) =>
+      events.push(`opened:${e.windowId}`),
+    )
+    void panel.open({ windowId: 9 })
+    stopBackground()
+    await tick()
+    await tick()
+    expect(events).toEqual([])
+    stopOpened()
   })
 })
 

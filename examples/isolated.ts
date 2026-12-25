@@ -1,23 +1,23 @@
 import type { Messages, Schema } from './shared'
 
-import { webextMessaging, webextStorage } from '@midra/webext-utils'
+import { createMessaging, createStorage, targets } from '@midra/webext-utils'
 
-const messaging = webextMessaging<Messages>()
+const messaging = createMessaging<Messages>()
 messaging.on('page:title', () => document.title)
+
 const bridge = messaging.installPageBridge({
   channel: 'example-public-v1',
   allowedOrigins: ['https://example.com'],
   fromPage: {
     'settings:theme': {
-      target: { context: 'background' },
-      validateData: (v): v is void => v === undefined,
+      target: targets.background(),
       validateResponse: (v): v is 'light' | 'dark' =>
         v === 'light' || v === 'dark',
     },
   },
-  toPage: {},
 })
-webextStorage<Schema>()
+
+createStorage<Schema>()
   .namespace('settings')
   .exposeToPage(bridge, {
     read: ['theme'],

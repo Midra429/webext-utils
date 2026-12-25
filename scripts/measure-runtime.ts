@@ -1,3 +1,5 @@
+import type { WebextError } from '../src/internal/errors'
+
 import { writeFile } from 'node:fs/promises'
 
 import { MessageHub } from '../src/messaging/hub'
@@ -10,13 +12,13 @@ const view = bus.realm('extension-page')
 const receiver = new MessageHub(view.env)
 const sender = new MessageHub(bus.realm('extension-page').env)
 const owner = {}
-const pending: Parameters<MessageHub['send']>[4] = new Set()
+const pending = new Set<(error: WebextError) => void>()
 const snapshot = () => ({
   ports: bus.activePorts(),
   listeners: bus.realms.reduce(
     (sum, realm) =>
       sum + realm.onMessage.listeners.size + realm.onConnect.listeners.size,
-    0
+    0,
   ),
   records: Object.keys(bus.records).length,
   pending: pending.size,
@@ -32,14 +34,14 @@ try {
   const registered = snapshot()
   const responses = await Promise.all(
     Array.from({ length: 100 }, (_, i) =>
-      sender.send(
-        'measure:echo',
-        i,
-        { target: { context: 'extension-page' } },
-        'send',
-        pending
-      )
-    )
+      sender.send({
+        name: 'measure:echo',
+        data: i,
+        target: { context: 'extension-page' },
+        mode: 'send',
+        cancellations: pending,
+      }),
+    ),
   )
   if (!responses.every((v, i) => v === i))
     throw Error('Response correlation failed')
@@ -70,7 +72,7 @@ try {
   if (process.env.RUNTIME_REPORT)
     await writeFile(
       process.env.RUNTIME_REPORT,
-      JSON.stringify(report, null, 2) + '\n'
+      JSON.stringify(report, null, 2) + '\n',
     )
 } finally {
   receiver.dispose(owner)

@@ -1,7 +1,8 @@
 export type Messages = {
-  'page:title': { data: void; response: string }
-  'settings:theme': { data: void; response: 'light' | 'dark' }
+  'page:title': () => string
+  'settings:theme': () => 'light' | 'dark'
 }
+
 export type Schema = {
   'settings.theme': 'light' | 'dark'
 }

@@ -1,16 +1,20 @@
-import { nativeMethod } from '../../src/internal/browser'
-import { webextMessaging } from '../../src/messaging'
-import { webextStorage } from '../../src/storage'
+import { getNativeMethod as nativeMethod } from '../../src/internal/browser'
+import { createMessaging } from '../../src/messaging'
+import { createStorage } from '../../src/storage'
 
-const messaging = webextMessaging<{
-  'popout:echo': { data: { value: string }; response: string }
+const messaging = createMessaging<{
+  'popout:echo': (data: { value: string }) => string
 }>()
-const storage = webextStorage<{ 'popout.lifecycle.last': string }>()
+const storage = createStorage<{ 'popout.lifecycle.last': string }>()
 messaging.on('popout:echo', async ({ value }) => {
   await storage.set('popout.lifecycle.last', `${value}:isolated`)
-  return (await storage.get('popout.lifecycle.last'))!
+  const saved = await storage.get('popout.lifecycle.last')
+  if (saved === undefined) throw Error('Missing stored lifecycle value')
+  return saved
 })
 void (async () => {
   await messaging.ready()
-  await nativeMethod('runtime', 'sendMessage')!({ fixture: 'content-ready' })
+  const sendMessage = nativeMethod('runtime', 'sendMessage')
+  if (!sendMessage) throw Error('Missing runtime.sendMessage')
+  await sendMessage({ fixture: 'content-ready' })
 })().catch(console.error)

@@ -1,16 +1,18 @@
+import type { MessageTarget } from '../src/messaging/types'
+
 import { afterEach, describe, expect, test } from 'bun:test'
 
 import { WebextError } from '../src/internal/errors'
-import { assertJson } from '../src/internal/json'
+import { assertJsonValue as assertJson } from '../src/internal/json'
 import { MessageHub } from '../src/messaging/hub'
 import {
+  createWireMessage as wire,
+  parseEnvelope as envelope,
+  parseMessageTarget as target,
+  parseWireRequest as request,
   PROTOCOL,
   RECORD_PREFIX,
-  deadline,
-  envelope,
-  request,
-  target,
-  wire,
+  withDeadline as deadline,
 } from '../src/messaging/protocol'
 import { NativeBus } from './helpers/messaging-native'
 
@@ -27,7 +29,7 @@ function setup() {
   cleanup.push(stop)
   const make = (
     kind: Parameters<NativeBus['realm']>[0] = 'extension-page',
-    meta: Record<string, unknown> = {}
+    meta: Record<string, unknown> = {},
   ) => {
     const native = bus.realm(kind, meta)
     const realm = new MessageHub(native.env)
@@ -42,8 +44,19 @@ function setup() {
       send: (
         key: string,
         data?: unknown,
-        options: Parameters<MessageHub['send']>[2] = {}
-      ) => realm.send(key, data, options, 'send', new Set()),
+        options: {
+          target?: MessageTarget
+          timeoutMs?: number
+          ignoreMissing?: boolean
+        } = {},
+      ) =>
+        realm.send({
+          name: key,
+          data,
+          ...options,
+          mode: 'send',
+          cancellations: new Set(),
+        }),
     }
   }
   const sender = make()
@@ -65,6 +78,8 @@ describe('JSON and protocol boundaries', () => {
         throw Error('must not execute')
       },
     }
+    const sparse: unknown[] = Array.from({ length: 0 })
+    sparse[1] = 1
     let nested: unknown = 0
     for (let i = 0; i < 66; i++) nested = { nested }
     for (const value of [
@@ -77,7 +92,7 @@ describe('JSON and protocol boundaries', () => {
       new Map(),
       new Set(),
       cycle,
-      [, 1],
+      sparse,
       { a: undefined },
       getter,
       { [Symbol()]: 1 },
@@ -102,13 +117,13 @@ describe('JSON and protocol boundaries', () => {
         tabId: 1,
         frameId: 0,
         documentId: 'doc',
-      })
+      }),
     ).toMatchObject({ documentId: 'doc' })
   })
   test('rejects malformed protocol and accepts unrelated messages silently', () => {
     expect(envelope({ hello: 'world' })).toBeUndefined()
     expect(() =>
-      envelope({ protocol: PROTOCOL, version: 2, type: 'request' })
+      envelope({ protocol: PROTOCOL, version: 2, type: 'request' }),
     ).toThrow()
     expect(() => request(wire('request', { id: 'x', deadline: NaN }))).toThrow()
   })
@@ -124,7 +139,7 @@ describe('request routing and errors', () => {
     })
     expect(await sender.send('sum', 2)).toBe(3)
     expect(bus.connects).toBe(0)
-    expect(await bg.send('sum', 4, {}, 'send', new Set())).toBe(5)
+    expect(await bg.send({ name: 'sum', data: 4, mode: 'send' })).toBe(5)
   })
   test('100 concurrent requests retain correlation and reverse completion order', async () => {
     const { make, sender } = setup()
@@ -137,9 +152,9 @@ describe('request routing and errors', () => {
     expect(
       await Promise.all(
         Array.from({ length: 100 }, (_, i) =>
-          sender.send('echo', i, { target: view })
-        )
-      )
+          sender.send('echo', i, { target: view }),
+        ),
+      ),
     ).toEqual(Array.from({ length: 100 }, (_, i) => i))
   })
   test('more than one receiver fails before handlers run; instance selector resolves it', async () => {
@@ -151,16 +166,16 @@ describe('request routing and errors', () => {
       await r.realm.ready()
     }
     await expect(
-      sender.send('work', undefined, { target: view })
+      sender.send('work', undefined, { target: view }),
     ).rejects.toMatchObject({ code: 'AMBIGUOUS_TARGET' })
     expect(calls).toBe(0)
     const id = String(
-      (Object.values(bus.records)[0] as { instanceId: string }).instanceId
+      (Object.values(bus.records)[0] as { instanceId: string }).instanceId,
     )
     expect(
       await sender.send('work', undefined, {
         target: { ...view, instanceId: id },
-      })
+      }),
     ).toBe(1)
   })
   test('content defaults to frame 0 and honors document and native sender identity', async () => {
@@ -181,7 +196,7 @@ describe('request routing and errors', () => {
     expect(
       await sender.send('title', undefined, {
         target: { context: 'content-script', tabId: 9 },
-      })
+      }),
     ).toBe('top')
     expect(
       await sender.send('title', undefined, {
@@ -191,7 +206,7 @@ describe('request routing and errors', () => {
           frameId: 2,
           documentId: 'child',
         },
-      })
+      }),
     ).toBe('child')
     await expect(
       sender.send('title', undefined, {
@@ -201,44 +216,42 @@ describe('request routing and errors', () => {
           frameId: 2,
           documentId: 'top',
         },
-      })
+      }),
     ).rejects.toMatchObject({ code: 'NO_RECEIVER' })
   })
   test('ignoreMissing suppresses only verified absence, including normal void success', async () => {
     const { bg, sender } = setup()
     expect(
-      await sender.send('absent', undefined, { ignoreMissing: true })
+      await sender.send('absent', undefined, { ignoreMissing: true }),
     ).toEqual({ delivered: false })
     bg.on({}, 'void', () => {})
     expect(
-      await sender.send('void', undefined, { ignoreMissing: true })
+      await sender.send('void', undefined, { ignoreMissing: true }),
     ).toEqual({ delivered: true, value: undefined })
     bg.on({}, 'error', () => {
       throw Error('secret')
     })
     await expect(
-      sender.send('error', undefined, { ignoreMissing: true })
+      sender.send('error', undefined, { ignoreMissing: true }),
     ).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
-    bg.on({}, 'reject', async () => {
-      throw Error('rejected')
-    })
+    bg.on({}, 'reject', () => Promise.reject(Error('rejected')))
     await expect(sender.send('reject')).rejects.toMatchObject({
       code: 'HANDLER_ERROR',
     })
     bg.on({}, 'hang', () => new Promise(() => {}))
     await expect(
-      sender.send('hang', undefined, { timeoutMs: 10, ignoreMissing: true })
+      sender.send('hang', undefined, { timeoutMs: 10, ignoreMissing: true }),
     ).rejects.toMatchObject({ code: 'TIMEOUT' })
   })
   test('missing router, native failures and unsupported MAIN are not absence', async () => {
     const { bus, sender, stop } = setup()
     stop()
     await expect(
-      sender.send('x', undefined, { ignoreMissing: true })
+      sender.send('x', undefined, { ignoreMissing: true }),
     ).rejects.toMatchObject({ code: 'ROUTER_UNAVAILABLE' })
     bus.requestError = Error('permission denied by native')
     await expect(
-      sender.send('x', undefined, { ignoreMissing: true })
+      sender.send('x', undefined, { ignoreMissing: true }),
     ).rejects.toMatchObject({ code: 'NATIVE_ERROR', cause: bus.requestError })
   })
   test('non JSON handler response is SERIALIZATION_ERROR', async () => {
@@ -262,11 +275,12 @@ describe('request routing and errors', () => {
     const { bus, bg } = setup()
     let calls = 0
     bg.on({}, 'x', () => ++calls)
-    const cb = [...bus.background!.onMessage.listeners][0]!
+    const [cb] = [...(bus.background?.onMessage.listeners ?? [])]
+    if (!cb) throw Error('Missing background onMessage listener')
     expect(
       cb({ foo: 1 }, { id: 'other' }, () => {
         throw Error('unexpected')
-      })
+      }),
     ).toBeUndefined()
     let received: unknown
     expect(
@@ -281,8 +295,8 @@ describe('request routing and errors', () => {
         { id: 'other' },
         (v: unknown) => {
           received = v
-        }
-      )
+        },
+      ),
     ).toBe(true)
     await tick()
     expect(received).toMatchObject({
@@ -313,19 +327,21 @@ describe('request routing and errors', () => {
     })
     await Promise.all([a.realm.ready(), b.realm.ready()])
     const options = { target: { context: 'content-script' as const, tabId: 1 } }
-    await sender.realm.send('notice', undefined, options, 'notify', new Set())
+    await sender.realm.send({
+      name: 'notice',
+      ...options,
+      mode: 'notify',
+    })
     expect(completed).toBe(true)
-    const report = (await sender.realm.send(
-      'notice',
-      undefined,
-      options,
-      'all',
-      new Set()
-    )) as { results: { delivered: boolean; error?: { code: string } }[] }
+    const report = (await sender.realm.send({
+      name: 'notice',
+      ...options,
+      mode: 'all',
+    })) as { results: { delivered: boolean; error?: { code: string } }[] }
     expect(report.results).toHaveLength(2)
     expect(report.results.filter((r) => r.delivered)).toHaveLength(1)
     expect(report.results.find((r) => !r.delivered)?.error?.code).toBe(
-      'HANDLER_ERROR'
+      'HANDLER_ERROR',
     )
   })
 })
@@ -364,7 +380,7 @@ describe('lifetime and restart recovery', () => {
     expect(bus.connects).toBe(connects + 1)
     expect(bus.probes).toHaveLength(1)
     expect(
-      bus.sends.filter((v) => (v as { name: string }).name === 'x')
+      bus.sends.filter((v) => (v as { name: string }).name === 'x'),
     ).toHaveLength(1)
   })
   test('explicit ready reconnects and content recovery probes documentId only', async () => {
@@ -384,7 +400,7 @@ describe('lifetime and restart recovery', () => {
     expect(
       await sender.send('x', undefined, {
         target: { context: 'content-script', tabId: 7, documentId: 'doc' },
-      })
+      }),
     ).toBe(7)
   })
   test('inflight receiver disconnect is TRANSPORT_CLOSED and is not replayed', async () => {
@@ -410,13 +426,12 @@ describe('lifetime and restart recovery', () => {
     const { bg, sender } = setup()
     bg.on({}, 'hang', () => new Promise(() => {}))
     const cancellations = new Set<(e: WebextError) => void>()
-    const pending = sender.realm.send(
-      'hang',
-      undefined,
-      { timeoutMs: 100 },
-      'send',
-      cancellations
-    )
+    const pending = sender.realm.send({
+      name: 'hang',
+      timeoutMs: 100,
+      mode: 'send',
+      cancellations,
+    })
     for (const cancel of cancellations)
       cancel(new WebextError('TRANSPORT_CLOSED', 'dispose', 'disposed'))
     await expect(pending).rejects.toMatchObject({ code: 'TRANSPORT_CLOSED' })
@@ -431,13 +446,13 @@ describe('lifetime and restart recovery', () => {
       generation: 1,
     }
     await expect(
-      sender.send('x', undefined, { target: view })
+      sender.send('x', undefined, { target: view }),
     ).rejects.toMatchObject({ code: 'NO_RECEIVER' })
     expect(Object.keys(bus.records)).toHaveLength(0)
     const fresh = setup()
     fresh.bus.storageError = Error('denied')
     await expect(
-      fresh.sender.send('x', undefined, { target: view, ignoreMissing: true })
+      fresh.sender.send('x', undefined, { target: view, ignoreMissing: true }),
     ).rejects.toMatchObject({ code: 'NATIVE_ERROR' })
     const hanging = setup()
     hanging.bus.records[`${RECORD_PREFIX}sleep`] = {
@@ -452,7 +467,7 @@ describe('lifetime and restart recovery', () => {
         target: view,
         ignoreMissing: true,
         timeoutMs: 20,
-      })
+      }),
     ).rejects.toMatchObject({ code: 'TIMEOUT' })
   })
   test('late reply after timeout does not corrupt a subsequent request', async () => {
@@ -464,7 +479,7 @@ describe('lifetime and restart recovery', () => {
     })
     await r.realm.ready()
     await expect(
-      sender.send('x', 1, { target: view, timeoutMs: 10 })
+      sender.send('x', 1, { target: view, timeoutMs: 10 }),
     ).rejects.toMatchObject({ code: 'TIMEOUT' })
     expect(await sender.send('x', 2, { target: view })).toBe(2)
     await new Promise((resolve) => setTimeout(resolve, 40))
@@ -473,11 +488,11 @@ describe('lifetime and restart recovery', () => {
   test('deadline cancellation removes tracking on success/error', async () => {
     const pending = new Set<(e: WebextError) => void>()
     expect(await deadline(Promise.resolve(1), Date.now() + 100, pending)).toBe(
-      1
+      1,
     )
     expect(pending.size).toBe(0)
     await expect(
-      deadline(Promise.reject(Error('fail')), Date.now() + 100, pending)
+      deadline(Promise.reject(Error('fail')), Date.now() + 100, pending),
     ).rejects.toThrow('fail')
     expect(pending.size).toBe(0)
   })
@@ -515,13 +530,31 @@ describe('registration races and validation', () => {
     await ready
     expect(await sender.send('two', undefined, { target: view })).toBe(2)
   })
+  test('handlers added during reconnect ready() are registered and dispose rejects pending sub.ready', async () => {
+    const { bus, make, sender } = setup()
+    const r = make()
+    r.on('one', () => 1)
+    await r.realm.ready()
+    bus.disconnect()
+    const reconnecting = r.realm.ready()
+    const twoSub = r.on('two', () => 2)
+    await Promise.all([reconnecting, twoSub.ready])
+    expect(await sender.send('two', undefined, { target: view })).toBe(2)
+
+    const another = make()
+    const pendingSub = another.on('three', () => 3)
+    another.realm.dispose(another.owner)
+    await expect(pendingSub.ready).rejects.toMatchObject({
+      code: 'TRANSPORT_CLOSED',
+    })
+  })
   test('handler-thrown WebextErrors remain HANDLER_ERROR', async () => {
     const { bg, sender } = setup()
     bg.on({}, 'x', () => {
       throw new WebextError('NO_RECEIVER', 'handler', 'user error')
     })
     await expect(
-      sender.send('x', undefined, { ignoreMissing: true })
+      sender.send('x', undefined, { ignoreMissing: true }),
     ).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
   })
   test('window filters use native getContexts identity', async () => {
@@ -533,23 +566,23 @@ describe('registration races and validation', () => {
     expect(
       await sender.send('x', undefined, {
         target: { context: 'popup', windowId: 8 },
-      })
+      }),
     ).toBe(1)
     await expect(
-      sender.send('x', undefined, { target: { context: 'popup', windowId: 9 } })
+      sender.send('x', undefined, {
+        target: { context: 'popup', windowId: 9 },
+      }),
     ).rejects.toMatchObject({ code: 'NO_RECEIVER' })
   })
   test('notifyAll background returns a per-endpoint ACK report', async () => {
     const { bg, sender } = setup()
     bg.on({}, 'notice', () => {})
     expect(
-      await sender.realm.send(
-        'notice',
-        undefined,
-        { target: { context: 'background' } },
-        'all',
-        new Set()
-      )
+      await sender.realm.send({
+        name: 'notice',
+        target: { context: 'background' },
+        mode: 'all',
+      }),
     ).toEqual({ results: [{ instanceId: 'background', delivered: true }] })
   })
   test('missing MAIN receiver and invalid options fail safely', async () => {
@@ -558,12 +591,12 @@ describe('registration races and validation', () => {
       sender.send('x', undefined, {
         target: { context: 'content-script', tabId: 1, world: 'MAIN' },
         ignoreMissing: true,
-      })
+      }),
     ).resolves.toEqual({ delivered: false })
     const sent = bus.sends.length
     for (const timeoutMs of [0, -1, Infinity, NaN, 2147483648])
       await expect(
-        sender.send('x', undefined, { timeoutMs })
+        sender.send('x', undefined, { timeoutMs }),
       ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
     await expect(sender.send('x', new Date())).rejects.toMatchObject({
       code: 'SERIALIZATION_ERROR',
@@ -573,7 +606,8 @@ describe('registration races and validation', () => {
   test('view registration without storage fails and cleans the failed Port', async () => {
     const { bus, make } = setup()
     const r = make()
-    delete bus.background!.api.storage
+    if (!bus.background) throw Error('Missing background realm')
+    delete bus.background.api.storage
     r.on('x', () => 1)
     await expect(r.realm.ready()).rejects.toMatchObject({
       code: 'PERMISSION_DENIED',
@@ -589,7 +623,8 @@ describe('registration races and validation', () => {
 
 test('malformed native response is rejected and cannot masquerade as absence', async () => {
   const { bus, sender } = setup()
-  bus.background!.onMessage.addListener((value, _from, respond) => {
+  if (!bus.background) throw Error('Missing background realm')
+  bus.background.onMessage.addListener((value, _from, respond) => {
     const v = value as { id: string }
     ;(respond as (v: unknown) => void)({
       ...wire('reply'),
@@ -599,7 +634,7 @@ test('malformed native response is rejected and cannot masquerade as absence', a
     })
   })
   await expect(
-    sender.send('x', undefined, { ignoreMissing: true })
+    sender.send('x', undefined, { ignoreMissing: true }),
   ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
 })
 
@@ -636,17 +671,16 @@ test('strictly identified deleted-tab candidates are removed without suppressing
     names: ['x'],
     generation: 1,
   }
-  const tabs = bus.background!.api.tabs as {
+  if (!bus.background) throw Error('Missing background realm')
+  const tabs = bus.background.api.tabs as {
     sendMessage: () => Promise<unknown>
   }
-  tabs.sendMessage = async () => {
-    throw Error('No tab with id: 99.')
-  }
+  tabs.sendMessage = () => Promise.reject(Error('No tab with id: 99.'))
   await expect(
     sender.send('x', undefined, {
       target: { context: 'content-script', tabId: 99 },
       ignoreMissing: true,
-    })
+    }),
   ).resolves.toEqual({ delivered: false })
   expect(Object.keys(bus.records)).toHaveLength(0)
 })
@@ -676,17 +710,17 @@ describe('window routing after a real native membership change', () => {
       expect(
         await sender.send('where', undefined, {
           target: { ...target, windowId: 2 },
-        })
+        }),
       ).toBe(9)
       receiver.native.nativeSender.tab = { id: 7, windowId: 9 }
       await expect(
-        sender.send('where', undefined, { target: { ...target, windowId: 2 } })
+        sender.send('where', undefined, { target: { ...target, windowId: 2 } }),
       ).rejects.toMatchObject({ code: 'NO_RECEIVER' })
       expect(calls).toBe(1)
       expect(
         await sender.send('where', undefined, {
           target: { ...target, windowId: 9 },
-        })
+        }),
       ).toBe(9)
       for (const mismatch of [
         { tabId: 8 },
@@ -696,7 +730,7 @@ describe('window routing after a real native membership change', () => {
         await expect(
           sender.send('where', undefined, {
             target: { ...target, windowId: 9, ...mismatch },
-          })
+          }),
         ).rejects.toMatchObject({ code: 'NO_RECEIVER' })
       // Persist the original stale snapshot, then force a fresh router restore.
       for (const key of Object.keys(bus.records))
@@ -704,12 +738,12 @@ describe('window routing after a real native membership change', () => {
       stop()
       cleanup.push(bg.startBackground())
       await expect(
-        sender.send('where', undefined, { target: { ...target, windowId: 2 } })
+        sender.send('where', undefined, { target: { ...target, windowId: 2 } }),
       ).rejects.toMatchObject({ code: 'NO_RECEIVER' })
       expect(
         await sender.send('where', undefined, {
           target: { ...target, windowId: 9 },
-        })
+        }),
       ).toBe(9)
       expect(Object.values(bus.records)[0]).toMatchObject({ windowId: 9 })
       expect(calls).toBe(3)

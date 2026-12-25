@@ -1,10 +1,13 @@
-import { nativeMethod, object, validId } from './browser'
+import { asRecord, getNativeMethod, isValidId } from './browser'
+import {
+  POPOUT_KEY_PREFIX,
+  POPOUT_PARAM,
+  POPOUT_TOKEN_PATTERN,
+} from './constants'
+
+export { POPOUT_KEY_PREFIX, POPOUT_PARAM, POPOUT_TOKEN_PATTERN }
 
 // Storage format shared by the popout manager (writer) and context (reader).
-export const POPOUT_PARAM = '__webext_utils_popout'
-export const POPOUT_KEY_PREFIX = '__webext_utils:popout:'
-const TOKEN_PATTERN = /^[\w-]{16,128}$/
-
 export interface PopoutRecord {
   version: 1
   status: 'ready'
@@ -16,62 +19,71 @@ export interface PopoutRecord {
   associatedTabId?: number
 }
 
-export function popoutToken(url: URL): string | undefined {
+/** URL のクエリから有効な popout トークンを 1 つだけ取り出します。 */
+export function parsePopoutToken(url: URL): string | undefined {
   const tokens = url.searchParams.getAll(POPOUT_PARAM)
-  return tokens.length === 1 && TOKEN_PATTERN.test(tokens[0] ?? '')
+  return tokens.length === 1 && POPOUT_TOKEN_PATTERN.test(tokens[0] ?? '')
     ? tokens[0]
     : undefined
 }
 
-export function popoutPage(url: URL): string {
+/** URL から内部の popout パラメーターを取り除いたページ URL を返します。 */
+export function stripPopoutParam(url: URL): string {
   const page = new URL(url.href)
   page.searchParams.delete(POPOUT_PARAM)
   return page.href
 }
 
+/** `storage.session` から popout 記録を読み取り、タブ・ウィンドウと照合します。 */
 export async function readPopoutRecord(
   url: URL,
   tabId: number,
-  windowId: number
+  windowId: number,
 ): Promise<PopoutRecord | undefined> {
-  const token = popoutToken(url)
-  const get = nativeMethod('storage', 'session', 'get')
-  if (!token || !get) return undefined
-  const key = `${POPOUT_KEY_PREFIX}${token}`
+  const token = parsePopoutToken(url)
+  const sessionGet = getNativeMethod('storage', 'session', 'get')
+  if (!token || !sessionGet) return undefined
+
+  const storageKey = `${POPOUT_KEY_PREFIX}${token}`
   // Pending records can become ready while the newly created page starts.
   for (let attempt = 0; attempt < 4; attempt++) {
-    const value = object(object(await get(key))?.[key])
-    if (
-      !value ||
-      value.version !== 1 ||
-      value.token !== token ||
-      value.page !== popoutPage(url)
+    const stored = asRecord(
+      asRecord(await sessionGet(storageKey))?.[storageKey],
     )
+    if (
+      !stored ||
+      stored.version !== 1 ||
+      stored.token !== token ||
+      stored.page !== stripPopoutParam(url)
+    ) {
       return undefined
-    if (value.status === 'pending' && attempt < 3) {
+    }
+    if (stored.status === 'pending' && attempt < 3) {
       await new Promise((resolve) => setTimeout(resolve, 25))
       continue
     }
     if (
-      value.status !== 'ready' ||
-      value.tabId !== tabId ||
-      value.windowId !== windowId ||
-      !validId(value.tabId) ||
-      !validId(value.windowId) ||
-      (value.source !== 'popup' && value.source !== 'side-panel') ||
-      (value.associatedTabId !== undefined && !validId(value.associatedTabId))
-    )
+      stored.status !== 'ready' ||
+      stored.tabId !== tabId ||
+      stored.windowId !== windowId ||
+      !isValidId(stored.tabId) ||
+      !isValidId(stored.windowId) ||
+      (stored.source !== 'popup' && stored.source !== 'side-panel') ||
+      (stored.associatedTabId !== undefined &&
+        !isValidId(stored.associatedTabId))
+    ) {
       return undefined
+    }
     return {
       version: 1,
       status: 'ready',
       token,
       tabId,
       windowId,
-      source: value.source,
-      page: value.page as string,
-      ...(validId(value.associatedTabId)
-        ? { associatedTabId: value.associatedTabId }
+      source: stored.source,
+      page: stored.page,
+      ...(isValidId(stored.associatedTabId)
+        ? { associatedTabId: stored.associatedTabId }
         : {}),
     }
   }

@@ -21,6 +21,7 @@ export type { Subscription, Unsubscribe } from './internal/types'
 export type {
   BackgroundTarget,
   ContentScriptTarget,
+  ContentScriptTargetOptions,
   Delivery,
   MessageData,
   MessageHandler,
@@ -37,20 +38,22 @@ export type {
   PageBridgeOptions,
   PageMessageRule,
   ResolvedMessages,
-  SendOptions,
+  ScopedMessagingClient,
+  TargetSendOptions,
   ViewTarget,
   ViewTargetContext,
+  ViewTargetOptions,
 } from './messaging'
 export type {
   OriginalUiClose,
   PopoutBaseOptions,
   PopoutBounds,
   PopoutHandle,
-  PopoutMessageTargetOptions,
   PopoutOptions,
   PopoutSource,
   PopoutSourceTarget,
   PopoutTab,
+  PopoutTabTargetOptions,
   PopupPopoutOptions,
   SidePanelPopoutOptions,
 } from './popout'
@@ -82,9 +85,27 @@ export type {
   UnknownStorageChange,
 } from './storage'
 
-export { webextContext } from './context'
+export { getContext, registerContext, resolveContext } from './context'
 export { WebextError, isWebextError } from './internal/errors'
-export { webextMessaging } from './messaging'
-export { webextPopout } from './popout'
-export { webextSidePanel } from './side-panel'
-export { webextStorage } from './storage'
+export { createMessaging, startMessagingBackground, targets } from './messaging'
+export {
+  closePopout,
+  getCurrentPopout,
+  getPopout,
+  openPopout,
+  startPopoutBackground,
+} from './popout'
+export {
+  closeSidePanel,
+  getSidePanelPage,
+  isSidePanelOpen,
+  onSidePanelClosed,
+  onSidePanelOpened,
+  openSidePanel,
+  registerSidePanelPage,
+  resetSidePanelPage,
+  setSidePanelPage,
+  startSidePanelBackground,
+  toggleSidePanel,
+} from './side-panel'
+export { createStorage, startStorageBackground } from './storage'

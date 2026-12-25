@@ -1,57 +1,71 @@
 // Consumes the built package through its real exports (no source alias).
 import {
-  webextContext,
-  webextMessaging,
-  webextPopout,
-  webextSidePanel,
-  webextStorage,
+  createMessaging,
+  createStorage,
+  getCurrentPopout,
+  getSidePanelPage,
+  openPopout,
+  resolveContext,
+  startMessagingBackground,
+  startPopoutBackground,
+  startStorageBackground,
+  targets,
 } from '@midra/webext-utils'
 
-import { nativeMethod } from '../../src/internal/browser'
+import { getNativeMethod as nativeMethod } from '../../src/internal/browser'
 
 declare const TEST_ORIGIN: string
 
 type Messages = {
-  'integration:inspect': {
-    data: void
-    response: { kind: string; theme: string; title: string; source: string }
+  'integration:inspect': () => {
+    kind: string
+    theme: string
+    title: string
+    source: string
   }
-  'integration:title': { data: void; response: string }
-  'integration:set': { data: string; response: void }
+  'integration:title': () => string
+  'integration:set': (value: string) => void
 }
 type Schema = { 'integration.theme': string }
-const messaging = webextMessaging<Messages>()
-const settings = webextStorage<Schema>().namespace('integration')
+const messaging = createMessaging<Messages>()
+const settings = createStorage<Schema>().namespace('integration')
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+function requireMethod(...path: string[]): (...args: unknown[]) => unknown {
+  const method = nativeMethod(...path)
+  if (!method) throw Error(`Missing native method: ${path.join('.')}`)
+  return method
+}
 
-export function integrationContent() {
+export function integrationContent(): void {
   messaging.on('integration:title', () => document.title)
 }
-export async function integrationView() {
-  await webextPopout.getCurrent()
-  await webextContext.resolve()
+export async function integrationView(): Promise<void> {
+  await getCurrentPopout()
+  await resolveContext()
   messaging.on('integration:set', (value) => settings.set('theme', value))
   messaging.on('integration:inspect', async () => {
-    const handle = await webextPopout.getCurrent()
+    const handle = await getCurrentPopout()
     if (!handle) throw Error('Missing popout')
-    const context = await webextContext.resolve()
-    const title = await messaging.send('integration:title', undefined, {
-      target: handle.messageTarget(),
-    })
+    const context = await resolveContext()
+    const title = await messaging
+      .to(handle.associatedTabTarget())
+      .send('integration:title')
+    const theme = await settings.get('theme')
+    if (theme === undefined) throw Error('Missing theme')
     return {
       kind: context.kind,
-      theme: (await settings.get('theme'))!,
+      theme,
       title,
       source: handle.source,
     }
   })
   void messaging.ready()
 }
-export function integrationBackground() {
+export function integrationBackground(): void {
   // Register at evaluation time, before any await.
-  webextMessaging.startBackground()
-  webextStorage.startBackground()
-  webextPopout.startBackground()
+  startMessagingBackground()
+  startStorageBackground()
+  startPopoutBackground()
   void (async () => {
     const reports: { name: string; passed: boolean; error?: string }[] = []
     async function test(name: string, run: () => Promise<void>) {
@@ -63,28 +77,30 @@ export function integrationBackground() {
       }
     }
     let tabId: number | undefined
-    const handles: Awaited<ReturnType<typeof webextPopout.open>>[] = []
+    const handles: Awaited<ReturnType<typeof openPopout>>[] = []
     const ensure = (
       value: unknown,
-      detail = 'Integration assertion failed'
+      detail = 'Integration assertion failed',
     ) => {
       if (!value) throw Error(detail)
     }
     await test('integration:five-modules', async () => {
       ensure(
-        (await webextContext.resolve()).kind === 'background',
-        'Background context'
+        (await resolveContext()).kind === 'background',
+        'Background context',
       )
-      const tab = (await nativeMethod('tabs', 'create')!({
+      const tab = (await requireMethod(
+        'tabs',
+        'create',
+      )({
         url: `${TEST_ORIGIN}/target`,
       })) as { id: number }
       tabId = tab.id
       let ready = false
       for (let n = 0; n < 100; n++) {
-        const result = await messaging.send('integration:title', undefined, {
-          target: { context: 'content-script', tabId },
-          ignoreMissing: true,
-        })
+        const result = await messaging
+          .to(targets.contentScript(tabId))
+          .trySend('integration:title')
         if (result.delivered) {
           ready = true
           break
@@ -96,25 +112,20 @@ export function integrationBackground() {
         version: 1,
         steps: { 1: (draft) => draft.set('theme', 'dark') },
       })
-      const page = await webextSidePanel.getPage()
+      const page = await getSidePanelPage()
       ensure(page?.endsWith('/integrated.html'), `Panel page: ${page}`)
       for (const source of ['popup', 'side-panel'] as const) {
-        const handle = await webextPopout.open({
+        const handle = await openPopout({
           source,
           associatedTabId: tabId,
         })
         handles.push(handle)
         ensure(handle.page === page, `Shared page: ${handle.page} vs ${page}`)
-        let response: Messages['integration:inspect']['response'] | undefined
+        let response: ReturnType<Messages['integration:inspect']> | undefined
         for (let n = 0; n < 100; n++) {
-          const result = await messaging.send(
-            'integration:inspect',
-            undefined,
-            {
-              target: { context: 'popout', windowId: handle.windowId },
-              ignoreMissing: true,
-            }
-          )
+          const result = await messaging
+            .to(targets.popout({ windowId: handle.windowId }))
+            .trySend('integration:inspect')
           if (result.delivered) {
             response = result.value
             break
@@ -126,28 +137,28 @@ export function integrationBackground() {
             response.theme === 'dark' &&
             response.title === 'Associated tab fixture' &&
             response.source === source,
-          `View response: ${JSON.stringify(response)} for ${source}`
+          `View response: ${JSON.stringify(response)} for ${source}`,
         )
       }
     })
     await test('integration:cross-view-watch', async () => {
       ensure(handles.length === 2)
+      const [firstHandle] = handles
+      if (!firstHandle) throw Error('Missing popout handle')
       const events: string[] = []
       const stop = settings.watch('theme', (e) => {
         if (e.newValue) events.push(e.newValue)
       })
       try {
-        await messaging.notify('integration:set', 'light', {
-          target: { context: 'popout', windowId: handles[0]!.windowId },
-        })
+        await messaging
+          .to(targets.popout({ windowId: firstHandle.windowId }))
+          .notify('integration:set', 'light')
         for (let n = 0; n < 100 && events.length === 0; n++) await delay(20)
         ensure(events.length === 1 && events[0] === 'light')
         for (const handle of handles) {
-          const response = await messaging.send(
-            'integration:inspect',
-            undefined,
-            { target: { context: 'popout', windowId: handle.windowId } }
-          )
+          const response = await messaging
+            .to(targets.popout({ windowId: handle.windowId }))
+            .send('integration:inspect')
           ensure(response.theme === 'light')
         }
       } finally {
@@ -156,7 +167,7 @@ export function integrationBackground() {
     })
     await test('integration:cleanup', async () => {
       for (const handle of handles) await handle.close()
-      if (tabId !== undefined) await nativeMethod('tabs', 'remove')!(tabId)
+      if (tabId !== undefined) await requireMethod('tabs', 'remove')(tabId)
       await settings.remove('theme')
       messaging.dispose()
     })

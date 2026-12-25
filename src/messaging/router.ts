@@ -1,49 +1,62 @@
-import type { Environment } from './environment'
-import type { Port } from './port'
-import type { Endpoint, Reply, Request } from './protocol'
+import type { NativePort } from '../internal/browser'
+import type { WebextError } from '../internal/errors'
+import type { BrowserEnvironment } from './environment'
+import type { EndpointRecord, WireReply, WireRequest } from './protocol'
 import type { MessageSender } from './types'
 
-import { object, validId } from '../internal/browser'
-import { nativeError } from '../internal/errors'
-import { observe, port } from './port'
+import { asRecord, isValidId, observeNativePort } from '../internal/browser'
+import { ENDPOINT_CONTEXT_KINDS } from '../internal/constants'
+import { toWebextError } from '../internal/errors'
 import {
-  PORT,
+  assertNativePort,
+  createFailureReply,
+  createMessagingError,
+  createSuccessReply,
+  createWireMessage,
+  isReceivingEndMissing,
+  matchesTarget,
+  parseEnvelope,
+  parseWireRequest,
+  PORT_NAME,
+  PROTOCOL,
   RECORD_PREFIX,
-  deadline,
-  envelope,
-  fail,
-  failure,
-  isMissing,
-  matches,
-  reply,
-  request,
-  success,
-  wire,
+  unwrapWireReply,
+  withDeadline,
 } from './protocol'
 
-interface Connected {
-  endpoint: Endpoint
-  port: Port
+const ENDPOINT_CONTEXT_SET: ReadonlySet<string> = new Set(
+  ENDPOINT_CONTEXT_KINDS,
+)
+
+interface ConnectedEndpoint {
+  endpoint: EndpointRecord
+  port: NativePort
 }
-interface Pending {
-  port: Port
+
+interface PendingDelivery {
+  port: NativePort
   resolve(value: unknown): void
   reject(error: unknown): void
 }
+
 export class Router {
-  private endpoints = new Map<string, Connected>()
-  private pending = new Map<string, Pending>()
-  private ports = new Set<Port>()
+  private endpoints = new Map<string, ConnectedEndpoint>()
+  private pendingDeliveries = new Map<string, PendingDelivery>()
+  private ports = new Set<NativePort>()
   private cleanups = new Set<() => void>()
-  private tasks = new Set<(error: ReturnType<typeof fail>) => void>()
+  private activeTasks = new Set<(error: WebextError) => void>()
   private stopped = false
   // Serializes read/modify/remove with registration and candidate verification.
   private storageQueue: Promise<unknown> = Promise.resolve()
   private restored: Promise<void> | undefined
+
   constructor(
-    private env: Environment,
-    private dispatch: (r: Request, sender: MessageSender) => Promise<Reply>,
-    private disconnected: (sender: MessageSender) => void = () => {}
+    private env: BrowserEnvironment,
+    private dispatch: (
+      request: WireRequest,
+      sender: MessageSender,
+    ) => Promise<WireReply>,
+    private onDisconnected: (sender: MessageSender) => void = () => {},
   ) {}
 
   start(): void {
@@ -51,45 +64,45 @@ export class Router {
       this.env.listen(
         ['runtime', 'onMessage'],
         (value, nativeSender, respond) => {
-          if (
-            object(value)?.protocol !== wire('').protocol ||
-            object(value)?.type !== 'request'
-          )
+          const record = asRecord(value)
+          if (record?.protocol !== PROTOCOL || record.type !== 'request') {
             return
+          }
           if (typeof respond !== 'function') return
+          const sendResponse = respond as (reply: unknown) => void
+
           void (async () => {
-            let id =
-              typeof object(value)?.id === 'string'
-                ? String(object(value)?.id)
-                : ''
+            let requestId = typeof record.id === 'string' ? record.id : ''
             try {
-              const r = request(value)
-              id = r.id
-              const from = this.env.sender(nativeSender)
-              respond(await this.route(r, from))
+              const wireRequest = parseWireRequest(value)
+              requestId = wireRequest.id
+              const sender = this.env.sender(nativeSender)
+              sendResponse(await this.route(wireRequest, sender))
             } catch (error) {
-              respond(failure(id, error))
+              sendResponse(createFailureReply(requestId, error))
             }
           })()
           return true
-        }
-      )
+        },
+      ),
     )
+
     this.cleanups.add(
       this.env.listen(['runtime', 'onConnect'], (value) => {
-        if (object(value)?.name !== PORT) return
-        const p = port(value)
+        if (asRecord(value)?.name !== PORT_NAME) return
+        const port = assertNativePort(value)
         try {
-          this.env.sender(p.sender)
+          this.env.sender(port.sender)
         } catch {
-          p.disconnect()
+          port.disconnect()
           return
         }
-        this.ports.add(p)
-        const cleanup = observe(
-          p,
-          (v) => {
-            void this.portMessage(p, v)
+
+        this.ports.add(port)
+        const cleanup = observeNativePort(
+          port,
+          (message) => {
+            void this.handlePortMessage(port, message)
           },
           () => {
             // Reading lastError consumes Chrome's disconnect diagnostic.
@@ -97,24 +110,30 @@ export class Router {
             this.restored = undefined
             cleanup()
             this.cleanups.delete(cleanup)
-            this.ports.delete(p)
-            for (const [id, c] of this.endpoints)
-              if (c.port === p) this.endpoints.delete(id)
-            for (const [id, pending] of this.pending)
-              if (pending.port === p) {
+            this.ports.delete(port)
+            for (const [id, connected] of this.endpoints) {
+              if (connected.port === port) this.endpoints.delete(id)
+            }
+            for (const [id, pending] of this.pendingDeliveries) {
+              if (pending.port === port) {
                 pending.reject(
-                  fail('TRANSPORT_CLOSED', '受信側との接続が切れました')
+                  createMessagingError(
+                    'TRANSPORT_CLOSED',
+                    '受信側との接続が切れました',
+                  ),
                 )
-                this.pending.delete(id)
+                this.pendingDeliveries.delete(id)
               }
-            this.disconnected(this.env.sender(p.sender))
-          }
+            }
+            this.onDisconnected(this.env.sender(port.sender))
+          },
         )
         this.cleanups.add(cleanup)
-      })
+      }),
     )
   }
-  private serialize<T>(work: () => Promise<T>): Promise<T> {
+
+  private serializeStorage<T>(work: () => Promise<T>): Promise<T> {
     const previous = this.storageQueue
     const task = (async () => {
       try {
@@ -127,285 +146,377 @@ export class Router {
     this.storageQueue = task.catch(() => {})
     return task
   }
-  private async portMessage(p: Port, value: unknown): Promise<void> {
-    const id =
-      typeof object(value)?.id === 'string' ? String(object(value)?.id) : ''
+
+  private async handlePortMessage(
+    port: NativePort,
+    value: unknown,
+  ): Promise<void> {
+    const rawId = asRecord(value)?.id
+    const messageId = typeof rawId === 'string' ? rawId : ''
     try {
-      const v = envelope(value)
-      if (!v || !id)
-        throw fail('VALIDATION_ERROR', 'Port のメッセージ形式が不正です')
-      if (v.type === 'reply') {
-        const pending = this.pending.get(id)
-        if (pending?.port === p) {
-          this.pending.delete(id)
-          pending.resolve(v)
+      const record = parseEnvelope(value)
+      if (!record || !messageId) {
+        throw createMessagingError(
+          'VALIDATION_ERROR',
+          'Port のメッセージ形式が不正です',
+        )
+      }
+
+      if (record.type === 'reply') {
+        const pending = this.pendingDeliveries.get(messageId)
+        if (pending?.port === port) {
+          this.pendingDeliveries.delete(messageId)
+          pending.resolve(record)
         }
         return
       }
-      if (v.type !== 'register' && v.type !== 'unregister')
-        throw fail('VALIDATION_ERROR', '不明な Port コマンドです')
-      const claimed = object(v.endpoint)
+
+      if (record.type !== 'register' && record.type !== 'unregister') {
+        throw createMessagingError(
+          'VALIDATION_ERROR',
+          '不明な Port コマンドです',
+        )
+      }
+
+      const claimed = asRecord(record.endpoint)
       if (
         !claimed ||
         typeof claimed.instanceId !== 'string' ||
-        !claimed.instanceId.length ||
+        claimed.instanceId.length === 0 ||
         claimed.instanceId.length > 128 ||
-        !validId(claimed.generation) ||
+        !isValidId(claimed.generation) ||
         !Array.isArray(claimed.names) ||
         claimed.names.length > 1024 ||
         !claimed.names.every(
-          (n) => typeof n === 'string' && n.length > 0 && n.length <= 256
+          (name) =>
+            typeof name === 'string' && name.length > 0 && name.length <= 256,
         )
-      )
-        throw fail('VALIDATION_ERROR', 'エンドポイントの登録内容が不正です')
-      const from = this.env.sender(p.sender)
+      ) {
+        throw createMessagingError(
+          'VALIDATION_ERROR',
+          'エンドポイントの登録内容が不正です',
+        )
+      }
+
+      const sender = this.env.sender(port.sender)
       // Role labels describe views; only native metadata confers identity.
       const context = claimed.context
-      if (
-        ![
-          'content-script',
-          'popup',
-          'side-panel',
-          'popout',
-          'options',
-          'extension-page',
-          'devtools',
-        ].includes(String(context))
-      )
-        throw fail('VALIDATION_ERROR', 'エンドポイントの実行場所が不正です')
-      const e: Endpoint = {
+      if (!ENDPOINT_CONTEXT_SET.has(String(context))) {
+        throw createMessagingError(
+          'VALIDATION_ERROR',
+          'エンドポイントの実行場所が不正です',
+        )
+      }
+
+      const endpoint: EndpointRecord = {
         instanceId: claimed.instanceId,
         generation: claimed.generation,
         names: claimed.names as string[],
-        context: context as Endpoint['context'],
+        context: context as EndpointRecord['context'],
       }
-      const nativeUrl = from.url
-      const root = this.env.method('runtime', 'getURL')?.('')
+
+      const extensionRoot = this.env.method('runtime', 'getURL')?.('')
       const isView =
-        typeof root === 'string' &&
-        typeof nativeUrl === 'string' &&
-        nativeUrl.startsWith(root)
+        typeof extensionRoot === 'string' &&
+        typeof sender.url === 'string' &&
+        sender.url.startsWith(extensionRoot)
       if (
         (context === 'content-script' && isView) ||
         (context !== 'content-script' && !isView)
-      )
-        throw fail(
+      ) {
+        throw createMessagingError(
           'ACCESS_DENIED',
-          'エンドポイントの実行場所がブラウザの送信元情報と一致しません'
+          'エンドポイントの実行場所がブラウザの送信元情報と一致しません',
         )
-      for (const key of [
+      }
+
+      for (const field of [
         'tabId',
         'frameId',
         'windowId',
         'documentId',
       ] as const) {
-        const val = from[key]
-        if (val !== undefined) Object.assign(e, { [key]: val })
+        const fieldValue = sender[field]
+        if (fieldValue !== undefined) {
+          Object.assign(endpoint, { [field]: fieldValue })
+        }
       }
-      if (isView && from.documentId) {
+
+      if (isView && sender.documentId) {
         const getContexts = this.env.method('runtime', 'getContexts')
         if (getContexts) {
-          const contexts = await getContexts({ documentIds: [from.documentId] })
-          const native = Array.isArray(contexts)
+          const contexts = await getContexts({
+            documentIds: [sender.documentId],
+          })
+          const matched = Array.isArray(contexts)
             ? contexts
-                .map(object)
-                .filter((c) => c?.documentId === from.documentId)
+                .map(asRecord)
+                .filter((item) => item?.documentId === sender.documentId)
             : []
-          if (native.length === 1)
-            for (const key of ['tabId', 'frameId', 'windowId'] as const) {
-              const val = native[0]?.[key]
-              if (validId(val)) Object.assign(e, { [key]: val })
+          if (matched.length === 1) {
+            for (const field of ['tabId', 'frameId', 'windowId'] as const) {
+              const fieldValue = matched[0]?.[field]
+              if (isValidId(fieldValue)) {
+                Object.assign(endpoint, { [field]: fieldValue })
+              }
             }
+          }
         }
       }
+
       if (context === 'content-script') {
         if (
-          !validId(e.tabId) ||
-          !validId(e.frameId) ||
+          !isValidId(endpoint.tabId) ||
+          !isValidId(endpoint.frameId) ||
           (claimed.world !== 'ISOLATED' && claimed.world !== 'MAIN')
-        )
-          throw fail(
+        ) {
+          throw createMessagingError(
             'ACCESS_DENIED',
-            'Content Script のエンドポイントにブラウザの送信元情報がありません'
+            'Content Script のエンドポイントにブラウザの送信元情報がありません',
           )
-        e.world = claimed.world as 'ISOLATED' | 'MAIN'
+        }
+        endpoint.world = claimed.world
       }
-      if (v.type === 'register' && e.names.length) await this.refreshWindow(e)
-      const existing = this.endpoints.get(e.instanceId)
-      if (existing && existing.port !== p)
-        throw fail('ACCESS_DENIED', 'エンドポイントの ID が重複しています')
-      await this.serialize(async () => {
-        const current = this.endpoints.get(e.instanceId)
+
+      if (record.type === 'register' && endpoint.names.length > 0) {
+        await this.refreshEndpointWindow(endpoint)
+      }
+
+      const existing = this.endpoints.get(endpoint.instanceId)
+      if (existing && existing.port !== port) {
+        throw createMessagingError(
+          'ACCESS_DENIED',
+          'エンドポイントの ID が重複しています',
+        )
+      }
+
+      await this.serializeStorage(async () => {
+        const current = this.endpoints.get(endpoint.instanceId)
         if (
           current &&
-          (current.port !== p || current.endpoint.generation >= e.generation)
-        )
-          throw fail(
+          (current.port !== port ||
+            current.endpoint.generation >= endpoint.generation)
+        ) {
+          throw createMessagingError(
             'VALIDATION_ERROR',
-            'エンドポイントの登録が古い世代のものです'
+            'エンドポイントの登録が古い世代のものです',
           )
-        const key = `${RECORD_PREFIX}${e.instanceId}`
-        if (v.type === 'unregister' || !e.names.length) {
-          await this.env.call(['storage', 'session', 'remove'], key)
-          if (this.endpoints.get(e.instanceId)?.port === p)
-            this.endpoints.delete(e.instanceId)
+        }
+
+        const storageKey = `${RECORD_PREFIX}${endpoint.instanceId}`
+        if (record.type === 'unregister' || endpoint.names.length === 0) {
+          await this.env.call(['storage', 'session', 'remove'], storageKey)
+          if (this.endpoints.get(endpoint.instanceId)?.port === port) {
+            this.endpoints.delete(endpoint.instanceId)
+          }
         } else {
-          await this.env.call(['storage', 'session', 'set'], { [key]: e })
-          if (this.ports.has(p) && !this.stopped)
-            this.endpoints.set(e.instanceId, { endpoint: e, port: p })
+          await this.env.call(['storage', 'session', 'set'], {
+            [storageKey]: endpoint,
+          })
+          if (this.ports.has(port) && !this.stopped) {
+            this.endpoints.set(endpoint.instanceId, { endpoint, port })
+          }
         }
       })
-      p.postMessage(success(id, undefined))
+
+      port.postMessage(createSuccessReply(messageId, undefined))
     } catch (error) {
       try {
-        p.postMessage(failure(id, error))
+        port.postMessage(createFailureReply(messageId, error))
       } catch {
         /* Disconnected: sender observes transport error. */
       }
     }
   }
-  private async refreshWindow(e: Endpoint): Promise<void> {
-    if (e.tabId === undefined) return
-    const get = this.env.method('tabs', 'get')
-    if (!get) throw fail('CONTEXT_UNAVAILABLE', 'tabs.get を使えません')
-    const tab = object(await get(e.tabId))
-    if (!validId(tab?.windowId))
-      throw fail('CONTEXT_UNAVAILABLE', 'タブがウィンドウに属していません')
-    e.windowId = tab.windowId
+
+  private async refreshEndpointWindow(endpoint: EndpointRecord): Promise<void> {
+    if (endpoint.tabId === undefined) return
+    const getTab = this.env.method('tabs', 'get')
+    if (!getTab) {
+      throw createMessagingError('CONTEXT_UNAVAILABLE', 'tabs.get を使えません')
+    }
+    const tab = asRecord(await getTab(endpoint.tabId))
+    if (!isValidId(tab?.windowId)) {
+      throw createMessagingError(
+        'CONTEXT_UNAVAILABLE',
+        'タブがウィンドウに属していません',
+      )
+    }
+    endpoint.windowId = tab.windowId
   }
-  private async restore(until: number): Promise<void> {
+
+  private async ensureRestored(deadlineMs: number): Promise<void> {
     if (!this.restored) {
-      this.restored = this.restoreCandidates(until)
+      this.restored = this.restoreSavedEndpoints(deadlineMs)
       // Permit explicit retry after a failed verification, without hiding it.
       void this.restored.catch(() => {
         this.restored = undefined
       })
     }
-    await deadline(this.restored, until, this.tasks)
+    await withDeadline(this.restored, deadlineMs, this.activeTasks)
   }
-  private async restoreCandidates(until: number): Promise<void> {
+
+  private async restoreSavedEndpoints(deadlineMs: number): Promise<void> {
     // Background-only messaging works without storage permission.
-    if (!this.env.method('storage', 'session', 'get'))
-      throw fail(
+    if (!this.env.method('storage', 'session', 'get')) {
+      throw createMessagingError(
         'PERMISSION_DENIED',
-        'Background 以外との送受信には storage.session が必要です'
+        'Background 以外との送受信には storage.session が必要です',
       )
-    const records = await this.serialize(() =>
-      this.env.call(['storage', 'session', 'get'], null)
+    }
+
+    const records = await this.serializeStorage(() =>
+      this.env.call(['storage', 'session', 'get'], null),
     )
-    const candidates = Object.entries(object(records) ?? {}).filter(([k]) =>
-      k.startsWith(RECORD_PREFIX)
+    const candidates = Object.entries(asRecord(records) ?? {}).filter(([key]) =>
+      key.startsWith(RECORD_PREFIX),
     )
+
     await Promise.all(
-      candidates.map(async ([key, value]) => {
-        const e = object(value)
+      candidates.map(async ([storageKey, value]) => {
+        const saved = asRecord(value)
         if (
-          !e ||
-          typeof e.instanceId !== 'string' ||
-          key !== `${RECORD_PREFIX}${e.instanceId}` ||
-          !Array.isArray(e.names) ||
-          !validId(e.generation) ||
-          ![
-            'content-script',
-            'popup',
-            'side-panel',
-            'popout',
-            'options',
-            'extension-page',
-            'devtools',
-          ].includes(String(e.context)) ||
-          ['tabId', 'frameId', 'windowId'].some(
-            (key) => e[key] !== undefined && !validId(e[key])
+          !saved ||
+          typeof saved.instanceId !== 'string' ||
+          storageKey !== `${RECORD_PREFIX}${saved.instanceId}` ||
+          !Array.isArray(saved.names) ||
+          !isValidId(saved.generation) ||
+          !ENDPOINT_CONTEXT_SET.has(String(saved.context)) ||
+          (['tabId', 'frameId', 'windowId'] as const).some(
+            (field) => saved[field] !== undefined && !isValidId(saved[field]),
           ) ||
-          (e.documentId !== undefined && typeof e.documentId !== 'string') ||
-          !e.names.every((n) => typeof n === 'string')
-        )
-          throw fail('VALIDATION_ERROR', '保存済みのエンドポイントが不正です')
-        if (this.endpoints.has(e.instanceId)) return
-        const control = wire('reconnect', {
-          id: crypto.randomUUID(),
-          instanceId: e.instanceId,
-          deadline: until,
+          (saved.documentId !== undefined &&
+            typeof saved.documentId !== 'string') ||
+          !saved.names.every((name) => typeof name === 'string')
+        ) {
+          throw createMessagingError(
+            'VALIDATION_ERROR',
+            '保存済みのエンドポイントが不正です',
+          )
+        }
+
+        if (this.endpoints.has(saved.instanceId)) return
+
+        const controlId = crypto.randomUUID()
+        const control = createWireMessage('reconnect', {
+          id: controlId,
+          instanceId: saved.instanceId,
+          deadline: deadlineMs,
         })
+
         let ack: unknown
         try {
-          const operation =
-            e.context === 'content-script'
+          const sendMethod =
+            saved.context === 'content-script'
               ? this.env.method('tabs', 'sendMessage')
               : this.env.method('runtime', 'sendMessage')
-          if (!operation)
-            throw fail(
+          if (!sendMethod) {
+            throw createMessagingError(
               'CONTEXT_UNAVAILABLE',
-              '再接続に使う通信手段がありません'
+              '再接続に使う通信手段がありません',
             )
+          }
           if (
-            e.context === 'content-script' &&
-            (!validId(e.tabId) || !validId(e.frameId))
-          )
-            throw fail(
+            saved.context === 'content-script' &&
+            (!isValidId(saved.tabId) || !isValidId(saved.frameId))
+          ) {
+            throw createMessagingError(
               'VALIDATION_ERROR',
-              '保存済みの Content Script の識別情報が不正です'
+              '保存済みの Content Script の識別情報が不正です',
             )
-          const options =
-            typeof e.documentId === 'string'
-              ? { documentId: e.documentId }
-              : { frameId: e.frameId }
-          ack = await deadline(
+          }
+          const sendOptions =
+            typeof saved.documentId === 'string'
+              ? { documentId: saved.documentId }
+              : { frameId: saved.frameId }
+          ack = await withDeadline(
             Promise.resolve(
-              e.context === 'content-script'
-                ? operation(e.tabId, control, options)
-                : operation(control)
+              saved.context === 'content-script'
+                ? sendMethod(saved.tabId, control, sendOptions)
+                : sendMethod(control),
             ),
-            until,
-            this.tasks
+            deadlineMs,
+            this.activeTasks,
           )
         } catch (error) {
-          const goneTab =
-            e.context === 'content-script' &&
+          const tabIsGone =
+            saved.context === 'content-script' &&
+            typeof saved.tabId === 'number' &&
             error instanceof Error &&
-            (error.message === `No tab with id: ${e.tabId}.` ||
-              error.message === `Invalid tab ID: ${e.tabId}`)
-          if (!isMissing(error) && !goneTab)
-            throw nativeError('messaging.reconnect', error)
+            (error.message === `No tab with id: ${saved.tabId}.` ||
+              error.message === `Invalid tab ID: ${saved.tabId}`)
+          if (!isReceivingEndMissing(error) && !tabIsGone) {
+            throw toWebextError('messaging.reconnect', error)
+          }
         }
+
         if (ack === undefined) {
-          await this.serialize(async () => {
+          await this.serializeStorage(async () => {
             // A concurrent fresh registration must survive stale-candidate cleanup.
-            if (!this.endpoints.has(String(e.instanceId)))
-              await this.env.call(['storage', 'session', 'remove'], key)
+            if (!this.endpoints.has(String(saved.instanceId))) {
+              await this.env.call(['storage', 'session', 'remove'], storageKey)
+            }
           })
           return
         }
-        reply(ack, String(object(control)?.id))
-        if (!this.endpoints.has(e.instanceId))
-          throw fail('TRANSPORT_CLOSED', '再接続の確認後に登録が見つかりません')
-      })
+
+        unwrapWireReply(ack, controlId)
+        if (!this.endpoints.has(saved.instanceId)) {
+          throw createMessagingError(
+            'TRANSPORT_CLOSED',
+            '再接続の確認後に登録が見つかりません',
+          )
+        }
+      }),
     )
   }
-  async route(r: Request, from: MessageSender): Promise<Reply> {
+
+  async route(
+    wireRequest: WireRequest,
+    sender: MessageSender,
+  ): Promise<WireReply> {
     try {
-      if (r.page && from.context !== 'content-script')
-        throw fail(
+      if (wireRequest.page && sender.context !== 'content-script') {
+        throw createMessagingError(
           'ACCESS_DENIED',
-          'ページからの中継には Content Script の送信元情報が必要です'
+          'ページからの中継には Content Script の送信元情報が必要です',
         )
-      from = { ...from, trust: r.page ? 'page' : 'extension' }
-      if (from.trust === 'page' && r.name.startsWith('__webext_utils'))
-        throw fail('ACCESS_DENIED', 'ページから内部サービスは呼び出せません')
-      if (this.stopped)
-        throw fail('ROUTER_UNAVAILABLE', 'ルーターは停止しています')
-      if (r.deadline <= Date.now())
-        throw fail('TIMEOUT', '要求の期限が切れました')
-      if (r.target.context === 'background') {
-        const response = await deadline(
-          this.dispatch(r, from),
-          r.deadline,
-          this.tasks
+      }
+
+      const effectiveSender: MessageSender = {
+        ...sender,
+        trust: wireRequest.page ? 'page' : 'extension',
+      }
+      if (
+        effectiveSender.trust === 'page' &&
+        wireRequest.name.startsWith('__webext_utils')
+      ) {
+        throw createMessagingError(
+          'ACCESS_DENIED',
+          'ページから内部サービスは呼び出せません',
         )
-        if (r.mode !== 'all') return response
-        if (!response.ok && response.error.code === 'NO_RECEIVER')
+      }
+      if (this.stopped) {
+        throw createMessagingError(
+          'ROUTER_UNAVAILABLE',
+          'ルーターは停止しています',
+        )
+      }
+      if (wireRequest.deadline <= Date.now()) {
+        throw createMessagingError('TIMEOUT', '要求の期限が切れました')
+      }
+
+      if (wireRequest.target.context === 'background') {
+        const response = await withDeadline(
+          this.dispatch(wireRequest, effectiveSender),
+          wireRequest.deadline,
+          this.activeTasks,
+        )
+        if (wireRequest.mode !== 'all') return response
+        if (!response.ok && response.error.code === 'NO_RECEIVER') {
           return response
-        return success(r.id, {
+        }
+        return createSuccessReply(wireRequest.id, {
           results: [
             response.ok
               ? { instanceId: 'background', delivered: true }
@@ -417,102 +528,154 @@ export class Router {
           ],
         })
       }
-      await this.restore(r.deadline)
-      if (r.target.windowId !== undefined) {
+
+      await this.ensureRestored(wireRequest.deadline)
+
+      if (wireRequest.target.windowId !== undefined) {
         // Port.sender is a snapshot. Recheck before matching even candidates
         // whose saved window does not match (including after SW restoration).
-        await deadline(
-          this.serialize(async () => {
-            for (const c of this.endpoints.values()) {
-              if (!c.endpoint.names.includes(r.name)) continue
-              await this.refreshWindow(c.endpoint)
+        await withDeadline(
+          this.serializeStorage(async () => {
+            for (const connected of this.endpoints.values()) {
+              if (!connected.endpoint.names.includes(wireRequest.name)) continue
+              await this.refreshEndpointWindow(connected.endpoint)
               await this.env.call(['storage', 'session', 'set'], {
-                [`${RECORD_PREFIX}${c.endpoint.instanceId}`]: c.endpoint,
+                [`${RECORD_PREFIX}${connected.endpoint.instanceId}`]:
+                  connected.endpoint,
               })
             }
           }),
-          r.deadline,
-          this.tasks
+          wireRequest.deadline,
+          this.activeTasks,
         )
       }
-      const selected = [...this.endpoints.values()].filter(
-        (c) =>
-          c.endpoint.names.includes(r.name) &&
-          matches(c.endpoint, r.target, r.mode === 'all')
+
+      const matched = [...this.endpoints.values()].filter(
+        (connected) =>
+          connected.endpoint.names.includes(wireRequest.name) &&
+          matchesTarget(
+            connected.endpoint,
+            wireRequest.target,
+            wireRequest.mode === 'all',
+          ),
       )
-      if (!selected.length)
-        throw fail('NO_RECEIVER', '宛先に一致する受信ハンドラーがありません')
-      if (r.mode !== 'all' && selected.length !== 1)
-        throw fail(
-          'AMBIGUOUS_TARGET',
-          '宛先に複数の受信ハンドラーが一致しました'
+      if (matched.length === 0) {
+        throw createMessagingError(
+          'NO_RECEIVER',
+          '宛先に一致する受信ハンドラーがありません',
         )
-      if (r.mode === 'all') {
+      }
+      if (wireRequest.mode !== 'all' && matched.length !== 1) {
+        throw createMessagingError(
+          'AMBIGUOUS_TARGET',
+          '宛先に複数の受信ハンドラーが一致しました',
+        )
+      }
+
+      if (wireRequest.mode === 'all') {
         const results = await Promise.all(
-          selected.map(async (c) => {
+          matched.map(async (connected) => {
             try {
-              reply(await this.deliver(c, r, from), r.id)
-              return { instanceId: c.endpoint.instanceId, delivered: true }
-            } catch (error) {
-              const e = nativeError('messaging', error)
+              unwrapWireReply(
+                await this.deliverToEndpoint(
+                  connected,
+                  wireRequest,
+                  effectiveSender,
+                ),
+                wireRequest.id,
+              )
               return {
-                instanceId: c.endpoint.instanceId,
+                instanceId: connected.endpoint.instanceId,
+                delivered: true,
+              }
+            } catch (error) {
+              const webextError = toWebextError('messaging', error)
+              return {
+                instanceId: connected.endpoint.instanceId,
                 delivered: false,
-                error: { code: e.code, message: e.message },
+                error: {
+                  code: webextError.code,
+                  message: webextError.message,
+                },
               }
             }
-          })
+          }),
         )
-        return success(r.id, { results })
+        return createSuccessReply(wireRequest.id, { results })
       }
-      return await this.deliver(selected[0]!, r, from)
+
+      const [endpoint] = matched
+      if (!endpoint) {
+        return createFailureReply(
+          wireRequest.id,
+          createMessagingError('NO_RECEIVER', '受信側が見つかりません'),
+        )
+      }
+      return await this.deliverToEndpoint(
+        endpoint,
+        wireRequest,
+        effectiveSender,
+      )
     } catch (error) {
-      return failure(r.id, error)
+      return createFailureReply(wireRequest.id, error)
     }
   }
-  private async deliver(
-    c: Connected,
-    r: Request,
-    from: MessageSender
-  ): Promise<Reply> {
+
+  private async deliverToEndpoint(
+    connected: ConnectedEndpoint,
+    wireRequest: WireRequest,
+    sender: MessageSender,
+  ): Promise<WireReply> {
     const deliveryId = crypto.randomUUID()
     try {
-      const result = await deadline(
+      const result = await withDeadline(
         new Promise<unknown>((resolve, reject) => {
-          this.pending.set(deliveryId, { port: c.port, resolve, reject })
+          this.pendingDeliveries.set(deliveryId, {
+            port: connected.port,
+            resolve,
+            reject,
+          })
           try {
-            c.port.postMessage(
-              wire('deliver', {
+            connected.port.postMessage(
+              createWireMessage('deliver', {
                 id: deliveryId,
-                instanceId: c.endpoint.instanceId,
-                request: r,
-                sender: from,
-              })
+                instanceId: connected.endpoint.instanceId,
+                request: wireRequest,
+                sender,
+              }),
             )
           } catch (cause) {
-            reject(fail('TRANSPORT_CLOSED', String(cause)))
+            reject(createMessagingError('TRANSPORT_CLOSED', String(cause)))
           }
         }),
-        r.deadline,
-        this.tasks
+        wireRequest.deadline,
+        this.activeTasks,
       )
-      return success(r.id, reply(result, deliveryId))
+      return createSuccessReply(
+        wireRequest.id,
+        unwrapWireReply(result, deliveryId),
+      )
     } catch (error) {
-      return failure(r.id, error)
+      return createFailureReply(wireRequest.id, error)
     } finally {
-      this.pending.delete(deliveryId)
+      this.pendingDeliveries.delete(deliveryId)
     }
   }
+
   stop(): void {
     this.stopped = true
-    for (const cancel of this.tasks)
-      cancel(fail('TRANSPORT_CLOSED', 'ルーターが停止しました'))
-    for (const pending of this.pending.values())
-      pending.reject(fail('TRANSPORT_CLOSED', 'ルーターが停止しました'))
-    this.pending.clear()
+    for (const cancel of this.activeTasks) {
+      cancel(createMessagingError('TRANSPORT_CLOSED', 'ルーターが停止しました'))
+    }
+    for (const pending of this.pendingDeliveries.values()) {
+      pending.reject(
+        createMessagingError('TRANSPORT_CLOSED', 'ルーターが停止しました'),
+      )
+    }
+    this.pendingDeliveries.clear()
     for (const cleanup of this.cleanups) cleanup()
     this.cleanups.clear()
-    for (const p of this.ports) p.disconnect()
+    for (const port of this.ports) port.disconnect()
     this.ports.clear()
     this.endpoints.clear()
   }

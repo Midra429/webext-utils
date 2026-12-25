@@ -1,50 +1,62 @@
 import type { ContextInfo } from '../context'
 import type { MessageSender } from './types'
 
-import { webextContext } from '../context'
-import { nativeMethod, nativeValue } from '../internal/browser'
-import { nativeError } from '../internal/errors'
-import { fail, sender } from './protocol'
+import { getContext, resolveContext } from '../context'
+import { getNativeMethod, getNativeValue } from '../internal/browser'
+import { toWebextError } from '../internal/errors'
+import { createMessagingError, parseNativeSender } from './protocol'
 
 // A narrow native boundary, also used by deterministic multi-realm tests.
-export class Environment {
-  method = nativeMethod
-  value = nativeValue
-  context: { get(): ContextInfo; resolve(): Promise<ContextInfo> } =
-    webextContext
+export class BrowserEnvironment {
+  method = getNativeMethod
+  value = getNativeValue
+  context: { get(): ContextInfo; resolve(): Promise<ContextInfo> } = {
+    get: getContext,
+    resolve: resolveContext,
+  }
+
   async call(path: string[], ...args: unknown[]): Promise<unknown> {
-    const method = this.method(...path)
-    if (!method)
-      throw fail(
+    const fn = this.method(...path)
+    if (!fn) {
+      throw createMessagingError(
         path[0] === 'storage' ? 'PERMISSION_DENIED' : 'CONTEXT_UNAVAILABLE',
-        `${path.join('.')} がありません`
+        `${path.join('.')} がありません`,
       )
+    }
     try {
-      return await method(...args)
+      return await fn(...args)
     } catch (error) {
-      throw nativeError(path.join('.'), error)
+      throw toWebextError(path.join('.'), error)
     }
   }
+
   listen(
     path: string[],
-    listener: (...args: unknown[]) => unknown
+    listener: (...args: unknown[]) => unknown,
   ): () => void {
-    const add = this.method(...path, 'addListener')
-    const remove = this.method(...path, 'removeListener')
-    if (!add || !remove)
-      throw fail('CONTEXT_UNAVAILABLE', `${path.join('.')} がありません`)
-    add(listener)
+    const addListener = this.method(...path, 'addListener')
+    const removeListener = this.method(...path, 'removeListener')
+    if (!addListener || !removeListener) {
+      throw createMessagingError(
+        'CONTEXT_UNAVAILABLE',
+        `${path.join('.')} がありません`,
+      )
+    }
+    addListener(listener)
     return () => {
-      remove(listener)
+      removeListener(listener)
     }
   }
-  sender(value: unknown): MessageSender {
-    const from = sender(value, this.value('runtime', 'id'))
-    const root = this.method('runtime', 'getURL')?.('')
-    return typeof root === 'string' && from.url?.startsWith(root)
-      ? { ...from, context: 'extension-page' }
-      : from
+
+  sender(nativeSender: unknown): MessageSender {
+    const parsed = parseNativeSender(nativeSender, this.value('runtime', 'id'))
+    const extensionRoot = this.method('runtime', 'getURL')?.('')
+    return typeof extensionRoot === 'string' &&
+      parsed.url?.startsWith(extensionRoot)
+      ? { ...parsed, context: 'extension-page' }
+      : parsed
   }
+
   ownSender(): MessageSender {
     return {
       id: String(this.value('runtime', 'id')),

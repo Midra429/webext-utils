@@ -5,14 +5,16 @@ import type {
 } from '@midra/webext-utils/context'
 
 import {
-  WebextError,
+  getContext,
   isWebextError,
-  webextContext,
+  registerContext,
+  resolveContext,
+  WebextError,
 } from '@midra/webext-utils/context'
 
-const info: ContextInfo = webextContext.get()
-const pending: Promise<ContextInfo> = webextContext.resolve()
-const stop: Unsubscribe = webextContext.register({
+const info: ContextInfo = getContext()
+const pending: Promise<ContextInfo> = resolveContext()
+const stop: Unsubscribe = registerContext({
   kind: 'content-script',
   world: 'MAIN',
 })
@@ -32,17 +34,17 @@ if (info.kind === 'background') {
   void info.implementation
 }
 // @ts-expect-error popout-only metadata requires narrowing
-info.origin
+void info.origin
 // @ts-expect-error window identity is optional outside the popout branch
 const unsafe: number = info.windowId
 // @ts-expect-error MAIN is not a standalone context kind
-webextContext.register({ kind: 'MAIN' })
+registerContext({ kind: 'MAIN' })
 // @ts-expect-error execution world is required
-webextContext.register({ kind: 'content-script' })
+registerContext({ kind: 'content-script' })
 // @ts-expect-error identity cannot be supplied by registration
-webextContext.register({ kind: 'popup', tabId: 123 })
+registerContext({ kind: 'popup', tabId: 123 })
 // @ts-expect-error popout requires a verified record
-webextContext.register({ kind: 'popout' })
+registerContext({ kind: 'popout' })
 // @ts-expect-error unknown cannot be registered
 const registration: ContextRegistration = { kind: 'unknown' }
 // @ts-expect-error public snapshots cannot be mutated

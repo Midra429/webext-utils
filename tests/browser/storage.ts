@@ -1,7 +1,13 @@
-import { nativeMethod, object } from '../../src/internal/browser'
-import { webextMessaging } from '../../src/messaging'
-import { webextStorage } from '../../src/storage'
-import { JOURNAL, META } from '../../src/storage/utils'
+import {
+  asRecord as object,
+  getNativeMethod as nativeMethod,
+} from '../../src/internal/browser'
+import { createMessaging } from '../../src/messaging'
+import { createStorage, startStorageBackground } from '../../src/storage'
+import {
+  STORAGE_JOURNAL_KEY as JOURNAL,
+  STORAGE_META_KEY as META,
+} from '../../src/storage/keys'
 import { bridgeResult } from './bridge'
 import { testOrigin } from './report'
 
@@ -12,7 +18,7 @@ type Schema = {
   'fixture.public.secret': string
   'fixture.race.count': number
 }
-type Messages = { 'storage:begin-race': { data: void; response: void } }
+type Messages = { 'storage:begin-race': () => void }
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 function check(v: boolean, detail = ''): void {
   if (!v) throw Error(`Storage fixture assertion failed: ${detail}`)
@@ -25,14 +31,14 @@ async function until(run: () => boolean): Promise<void> {
   throw Error('Storage event timed out')
 }
 export function storageBackground(): Promise<void> {
-  webextStorage.startBackground()
-  const messaging = webextMessaging<Messages>()
+  startStorageBackground()
+  const messaging = createMessaging<Messages>()
   messaging.on('storage:begin-race', async () => {
     let entered!: () => void
     const begun = new Promise<void>((resolve) => {
       entered = resolve
     })
-    const task = webextStorage<Schema>()
+    const task = createStorage<Schema>()
       .namespace('fixture.race')
       .migrate({
         version: 1,
@@ -50,7 +56,7 @@ export function storageBackground(): Promise<void> {
   return (async () => {
     await bridgeResult('storage:native-areas', async () => {
       for (const area of ['local', 'sync', 'session'] as const) {
-        const storage = webextStorage<{ 'fixture.native.value': string }>({
+        const storage = createStorage<{ 'fixture.native.value': string }>({
           area,
         })
         await storage.set('fixture.native.value', area)
@@ -63,7 +69,7 @@ export function storageBackground(): Promise<void> {
       // Firefox storage.session cannot read back a top-level "toString", so
       // every browser rejects such keys and accepts them inside a namespace.
       for (const area of ['local', 'sync', 'session'] as const) {
-        const storage = webextStorage<{
+        const storage = createStorage<{
           'fixture.intrinsic.toString': string
           toString: string
         }>({ area })
@@ -73,7 +79,7 @@ export function storageBackground(): Promise<void> {
         } catch (error) {
           check(
             object(error)?.code === 'INVALID_ARGUMENT',
-            `${area}.toString: ${String(error)}`
+            `${area}.toString: ${String(error)}`,
           )
         }
         const key = 'fixture.intrinsic.toString'
@@ -82,14 +88,14 @@ export function storageBackground(): Promise<void> {
         const actual = await storage.get(key)
         check(
           actual === area,
-          `${area}.${key}: saved ${JSON.stringify(actual)}`
+          `${area}.${key}: saved ${JSON.stringify(actual)}`,
         )
         await storage.remove(key)
         check((await storage.get(key)) === undefined, `${area}.${key}: removed`)
       }
     })
     await bridgeResult('storage:native-watch', async () => {
-      const storage = webextStorage<{ 'fixture.watch.value': string }>()
+      const storage = createStorage<{ 'fixture.watch.value': string }>()
       const events: unknown[] = []
       const stop = storage.watch('fixture.watch.value', (e) => events.push(e))
       try {
@@ -108,7 +114,7 @@ export function storageBackground(): Promise<void> {
       await nativeMethod(
         'storage',
         'local',
-        'set'
+        'set',
       )?.({
         [JOURNAL]: {
           id: crypto.randomUUID(),
@@ -118,26 +124,26 @@ export function storageBackground(): Promise<void> {
           entries: [{ key: 'fixture.recovery.value', after: 'recovered' }],
         },
       })
-      const storage = webextStorage<{ 'fixture.recovery.value': string }>()
+      const storage = createStorage<{ 'fixture.recovery.value': string }>()
       check((await storage.get('fixture.recovery.value')) === 'recovered')
       const saved = (await nativeMethod(
         'storage',
         'local',
-        'get'
+        'get',
       )?.([JOURNAL, META])) as Record<string, unknown>
       check(
         saved[JOURNAL] === undefined &&
-          (saved[META] as Record<string, unknown>)['fixture.recovery'] === 1
+          (saved[META] as Record<string, unknown>)['fixture.recovery'] === 1,
       )
     })
   })()
 }
 export async function storageView(): Promise<void> {
   await bridgeResult('storage:context-lock', async () => {
-    const messaging = webextMessaging<Messages>()
+    const messaging = createMessaging<Messages>()
     try {
       await messaging.notify('storage:begin-race')
-      const storage = webextStorage<Schema>().namespace('fixture.race')
+      const storage = createStorage<Schema>().namespace('fixture.race')
       let ran = false
       const result = await storage.migrate({
         version: 1,
@@ -151,7 +157,7 @@ export async function storageView(): Promise<void> {
       check(
         result.applied.length === 0 &&
           !ran &&
-          (await storage.get('count')) === 1
+          (await storage.get('count')) === 1,
       )
     } finally {
       messaging.dispose()
@@ -159,14 +165,14 @@ export async function storageView(): Promise<void> {
   })
 }
 export async function storageIsolated(): Promise<void> {
-  const messaging = webextMessaging()
+  const messaging = createMessaging()
   const bridge = messaging.installPageBridge({
     channel: 'fixture-storage',
     allowedOrigins: [testOrigin],
     fromPage: {},
     toPage: {},
   })
-  webextStorage<Schema>()
+  createStorage<Schema>()
     .namespace('fixture.public')
     .exposeToPage(bridge, {
       read: ['theme', 'language'],
@@ -178,7 +184,7 @@ export async function storageIsolated(): Promise<void> {
       },
     })
   await bridgeResult('storage:content-rpc', async () => {
-    const storage = webextStorage<Schema>().namespace('fixture.content')
+    const storage = createStorage<Schema>().namespace('fixture.content')
     const events: unknown[] = []
     const stop = storage.watch('theme', (e) => events.push(e))
     try {
@@ -190,8 +196,8 @@ export async function storageIsolated(): Promise<void> {
       await until(() => events.length === 2)
       let denied = false
       try {
-        await webextStorage<Schema>({ area: 'session' }).get(
-          'fixture.content.theme'
+        await createStorage<Schema>({ area: 'session' }).get(
+          'fixture.content.theme',
         )
       } catch (error) {
         denied =
@@ -206,7 +212,7 @@ export async function storageIsolated(): Promise<void> {
   })
 }
 export async function storageMain(): Promise<void> {
-  const storage = webextStorage<Schema>({
+  const storage = createStorage<Schema>({
     bridge: { channel: 'fixture-storage' },
   })
   await bridgeResult('storage:main-policy', async () => {
@@ -233,14 +239,14 @@ export async function storageMain(): Promise<void> {
       }
     }
     check(
-      denied === 2 && (await storage.get('fixture.public.theme')) === 'dark'
+      denied === 2 && (await storage.get('fixture.public.theme')) === 'dark',
     )
   })
   await bridgeResult('storage:main-watch', async () => {
     const events: unknown[] = []
     const stop = storage
       .namespace('fixture.public')
-      .watchAll(['theme'], (e) => events.push(e))
+      .watchMany(['theme'], (e) => events.push(e))
     try {
       await stop.ready
       await storage.set('fixture.public.theme', 'light')

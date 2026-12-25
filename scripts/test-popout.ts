@@ -17,7 +17,7 @@ const server = Bun.serve({
     if (new URL(request.url).pathname === '/target')
       return new Response(
         '<!doctype html><title>Associated tab fixture</title>',
-        { headers: { 'Content-Type': 'text/html' } }
+        { headers: { 'Content-Type': 'text/html' } },
       )
     if (new URL(request.url).pathname === '/ready') {
       await request.text()
@@ -44,7 +44,7 @@ let socket: WebSocket | undefined
 async function webdriver(
   path: string,
   body?: unknown,
-  method = body === undefined ? 'GET' : 'POST'
+  method = body === undefined ? 'GET' : 'POST',
 ): Promise<unknown> {
   const response = await fetch(`${webdriverUrl}${path}`, {
     method,
@@ -66,12 +66,15 @@ function freePort(): number {
     port: 0,
     fetch: () => new Response(''),
   })
-  const port = probe.port!
-  probe.stop(true)
+  const { port } = probe
+  void probe.stop(true)
+  if (port === undefined) throw new Error('Failed to allocate port')
   return port
 }
 const deadline = Date.now() + (manual ? 300000 : 60000)
-async function poll<T>(read: () => Promise<T | undefined>): Promise<T> {
+async function poll<T>(
+  read: () => Promise<T | undefined> | T | undefined,
+): Promise<T> {
   while (Date.now() < deadline) {
     const value = await read()
     if (value !== undefined) return value
@@ -91,11 +94,13 @@ try {
     format: 'iife',
     define: { TEST_ORIGIN: JSON.stringify(`http://127.0.0.1:${server.port}`) },
   })
-  if (!build.success) throw new Error(String(build.logs))
+  if (!build.success) {
+    throw new Error(build.logs.map((log) => log.message).join('\n'))
+  }
   for (const name of ['ui.html', 'panel.html', 'other.html'])
     await writeFile(
       join(temp, name),
-      '<!doctype html><title>Popout fixture</title><script src="popout-view.js" defer></script>'
+      '<!doctype html><title>Popout fixture</title><script src="popout-view.js" defer></script>',
     )
   await writeFile(
     join(temp, 'manifest.json'),
@@ -135,7 +140,7 @@ try {
             background: { service_worker: 'popout-background.js' },
             side_panel: { default_path: 'panel.html' },
           }),
-    })
+    }),
   )
   if (firefox) {
     const port = freePort()
@@ -154,12 +159,12 @@ try {
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("browser.aboutwelcome.enabled", false);
-`
+`,
       )
       const app = binary.slice(0, binary.indexOf('.app/') + 4)
       if (!app.endsWith('.app'))
         throw new Error(
-          'FIREFOX_BINARY must point inside a Firefox.app on macOS'
+          'FIREFOX_BINARY must point inside a Firefox.app on macOS',
         )
       browser = Bun.spawn(
         [
@@ -174,7 +179,7 @@ user_pref("browser.aboutwelcome.enabled", false);
           '--marionette',
           ...(manual ? [] : ['-headless']),
         ],
-        { stdout: 'inherit', stderr: 'inherit' }
+        { stdout: 'inherit', stderr: 'inherit' },
       )
     }
     driver = Bun.spawn(
@@ -186,7 +191,7 @@ user_pref("browser.aboutwelcome.enabled", false);
           ? ['--connect-existing', '--marionette-port', String(marionettePort)]
           : []),
       ],
-      { stdout: 'inherit', stderr: 'inherit' }
+      { stdout: 'inherit', stderr: 'inherit' },
     )
     await poll(async () => {
       try {
@@ -225,7 +230,7 @@ user_pref("browser.aboutwelcome.enabled", false);
       path: temp,
       temporary: true,
     })
-    await poll(async () => (results.length === 12 ? true : undefined))
+    await poll(() => (results.length === 12 ? true : undefined))
   } else {
     browser = Bun.spawn(
       [
@@ -241,7 +246,7 @@ user_pref("browser.aboutwelcome.enabled", false);
         ...(process.env.CHROME_FLAGS?.split(' ').filter(Boolean) ?? []),
         'about:blank',
       ],
-      { stdout: 'inherit', stderr: 'inherit' }
+      { stdout: 'inherit', stderr: 'inherit' },
     )
     const port = await poll(async () => {
       try {
@@ -255,12 +260,12 @@ user_pref("browser.aboutwelcome.enabled", false);
         return undefined
       }
     })
-    const version = await (
+    const version: unknown = await (
       await fetch(`http://127.0.0.1:${port}/json/version`)
     ).json()
     browserInfo = version
     console.log(JSON.stringify({ browser: browserInfo }))
-    await poll(async () => (results.length === 12 ? true : undefined))
+    await poll(() => (results.length === 12 ? true : undefined))
     // Stop the real extension SW from a fixture page's CDP session. No normal
     // profile or unrelated extension target is connected or controlled.
     const target = await poll(async () => {
@@ -269,10 +274,11 @@ user_pref("browser.aboutwelcome.enabled", false);
       ).json()) as { url: string; webSocketDebuggerUrl: string }[]
       return targets.find((t) => t.url.includes('/ui.html?restart=1'))
     })
-    socket = new WebSocket(target.webSocketDebuggerUrl)
+    const ws = new WebSocket(target.webSocketDebuggerUrl)
+    socket = ws
     await new Promise<void>((resolve, reject) => {
-      socket!.onopen = () => resolve()
-      socket!.onerror = () => reject(Error('CDP connection failed'))
+      ws.onopen = () => resolve()
+      ws.onerror = () => reject(Error('CDP connection failed'))
     })
     let messageId = 0
     const pending = new Map<
@@ -283,7 +289,7 @@ user_pref("browser.aboutwelcome.enabled", false);
       }
     >()
     const versions = new Map<string, Record<string, unknown>>()
-    socket.onmessage = (event) => {
+    ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as {
         id?: number
         method?: string
@@ -291,8 +297,11 @@ user_pref("browser.aboutwelcome.enabled", false);
         result: Record<string, unknown>
         error?: unknown
       }
-      if (message.method === 'ServiceWorker.workerVersionUpdated')
-        for (const v of message.params!.versions)
+      if (
+        message.method === 'ServiceWorker.workerVersionUpdated' &&
+        message.params
+      )
+        for (const v of message.params.versions)
           versions.set(String(v.versionId), v)
       if (message.id) {
         const p = pending.get(message.id)
@@ -305,7 +314,7 @@ user_pref("browser.aboutwelcome.enabled", false);
       new Promise<Record<string, unknown>>((resolve, reject) => {
         const id = ++messageId
         pending.set(id, { resolve, reject })
-        socket!.send(JSON.stringify({ id, method, params }))
+        ws.send(JSON.stringify({ id, method, params }))
       })
     const evaluate = async (expression: string) => {
       const result = await send('Runtime.evaluate', {
@@ -320,19 +329,19 @@ user_pref("browser.aboutwelcome.enabled", false);
     try {
       const before = await evaluate('globalThis.__webextPopoutStageG.restore()')
       await send('ServiceWorker.enable')
-      const version = await poll(async () =>
+      const version = await poll(() =>
         [...versions.values()].find(
           (v) =>
             typeof v.scriptURL === 'string' &&
             v.scriptURL.endsWith('/popout-background.js') &&
-            v.runningStatus === 'running'
-        )
+            v.runningStatus === 'running',
+        ),
       )
       await send('ServiceWorker.stopWorker', { versionId: version.versionId })
-      await poll(async () =>
+      await poll(() =>
         versions.get(String(version.versionId))?.runningStatus === 'stopped'
           ? true
-          : undefined
+          : undefined,
       )
       const after = await evaluate('globalThis.__webextPopoutStageG.restore()')
       lifecycle = {
@@ -371,7 +380,7 @@ user_pref("browser.aboutwelcome.enabled", false);
   const failed = results.filter((result) => !result.passed)
   if (failed.length) throw new Error(`${failed.length} popout tests failed`)
   console.log(
-    `${firefox ? 'Firefox' : 'Chrome'} popout: ${results.length} passed`
+    `${firefox ? 'Firefox' : 'Chrome'} popout: ${results.length} passed`,
   )
 } finally {
   if (process.env.POPOUT_REPORT)
@@ -380,25 +389,29 @@ user_pref("browser.aboutwelcome.enabled", false);
       JSON.stringify(
         { browser: browserInfo, results, ...(lifecycle ? { lifecycle } : {}) },
         null,
-        2
-      ) + '\n'
+        2,
+      ) + '\n',
     )
   if (sessionId) {
     try {
       await webdriver(`/session/${sessionId}`, undefined, 'DELETE')
-    } catch {}
+    } catch {
+      /* Best-effort session cleanup. */
+    }
   }
   if (firefoxPid) {
     try {
       process.kill(firefoxPid, 'SIGTERM')
-    } catch {}
+    } catch {
+      /* Process may already have exited. */
+    }
   }
   driver?.kill('SIGTERM')
   if (driver) await driver.exited
   socket?.close()
   browser?.kill('SIGINT')
   if (browser) await browser.exited
-  server.stop(true)
+  await server.stop(true)
   await rm(temp, { recursive: true, force: true })
   await rm(profile, { recursive: true, force: true })
 }

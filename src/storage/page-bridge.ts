@@ -1,7 +1,11 @@
 import type { Unsubscribe } from '../internal/types'
 import type { ServiceClient } from '../messaging/page/services'
 import type { PageBridge } from '../messaging/types'
-import type { Change, Operation, StorageRuntime } from './runtime'
+import type {
+  RawStorageChange,
+  StorageOperation,
+  StorageRuntime,
+} from './runtime'
 import type {
   PageStoragePolicy,
   StorageArea,
@@ -9,20 +13,26 @@ import type {
   StorageWatchOptions,
 } from './types'
 
-import { object } from '../internal/browser'
-import { WebextError, nativeError } from '../internal/errors'
-import { assertJson } from '../internal/json'
+import { asRecord } from '../internal/browser'
+import { toWebextError, WebextError } from '../internal/errors'
+import { assertJsonValue, deepEqual } from '../internal/json'
+import { createSubscription } from '../internal/subscription'
 import { PageClient } from '../messaging/page/client'
 import {
   registerService,
   serviceClients,
   serviceHosts,
 } from '../messaging/page/services'
-import { parseRequest } from './runtime'
-import { subscription } from './subscription'
-import { equal, fail, join, key, segments, within } from './utils'
+import {
+  assertStorageKey,
+  assertStorageSegments,
+  createStorageError,
+  isWithinNamespace,
+  joinStorageKey,
+} from './keys'
+import { parseStorageRequest } from './runtime'
 
-type Rule = {
+interface ExposedRule {
   area: StorageArea
   runtime: StorageRuntime
   read: Set<string>
@@ -30,135 +40,173 @@ type Rule = {
   watch: Set<string>
   validate: Record<string, (value: unknown) => boolean>
 }
-type Subscription = {
+
+interface PageWatchSubscription {
   stop: Unsubscribe
   keys: string[]
   area: StorageArea
   emit(value: unknown): void
 }
-const hubs = new WeakMap<PageBridge, Hub>()
-class Hub {
-  rules = new Set<Rule>()
-  subscriptions = new Map<string, Subscription>()
-  stop: Unsubscribe
+
+const storageHubs = new WeakMap<PageBridge, StoragePageHub>()
+
+class StoragePageHub {
+  rules = new Set<ExposedRule>()
+  subscriptions = new Map<string, PageWatchSubscription>()
+  stopService: Unsubscribe
+
   constructor(bridge: PageBridge) {
-    this.stop = registerService(bridge, 'storage', this)
+    this.stopService = registerService(bridge, 'storage', this)
   }
+
   reset(): void {
     for (const sub of this.subscriptions.values()) sub.stop()
     this.subscriptions.clear()
   }
-  permission(
+
+  requireRule(
     area: StorageArea,
-    key: string,
-    operation: 'read' | 'write' | 'watch'
-  ): Rule {
-    const rule = [...this.rules].find(
-      (r) => r.area === area && r[operation].has(key)
+    storageKey: string,
+    permission: 'read' | 'write' | 'watch',
+  ): ExposedRule {
+    const matched = [...this.rules].find(
+      (rule) => rule.area === area && rule[permission].has(storageKey),
     )
-    if (!rule)
-      throw fail(
+    if (!matched) {
+      throw createStorageError(
         'ACCESS_DENIED',
-        'このストレージキーまたは操作は公開されていません'
+        'このストレージキーまたは操作は公開されていません',
       )
-    return rule
+    }
+    return matched
   }
-  check(rule: Rule, key: string, value: unknown): void {
+
+  validateValue(rule: ExposedRule, storageKey: string, value: unknown): void {
     if (value === undefined) return
     try {
-      if (rule.validate[key]?.(value) === true) return
+      if (rule.validate[storageKey]?.(value) === true) return
     } catch {
       /* Fail closed. */
     }
-    throw fail(
+    throw createStorageError(
       'VALIDATION_ERROR',
-      '公開しているストレージの値が検証に通りませんでした'
+      '公開しているストレージの値が検証に通りませんでした',
     )
   }
+
   async request(
     value: unknown,
-    emit: (value: unknown) => void
+    emit: (payload: unknown) => void,
   ): Promise<unknown> {
-    const v = object(value)
-    if (v?.operation === 'unwatch') {
+    const record = asRecord(value)
+    if (record?.operation === 'unwatch') {
       if (
-        Object.keys(v).some((k) => !['operation', 'id'].includes(k)) ||
-        typeof v.id !== 'string'
-      )
-        throw fail('INVALID_ARGUMENT', 'ストレージの購読解除の要求が不正です')
-      this.subscriptions.get(v.id)?.stop()
-      this.subscriptions.delete(v.id)
+        Object.keys(record).some(
+          (field) => field !== 'operation' && field !== 'id',
+        ) ||
+        typeof record.id !== 'string'
+      ) {
+        throw createStorageError(
+          'INVALID_ARGUMENT',
+          'ストレージの購読解除の要求が不正です',
+        )
+      }
+      this.subscriptions.get(record.id)?.stop()
+      this.subscriptions.delete(record.id)
       return
     }
-    const watching = v?.operation === 'watch'
+
+    const isWatch = record?.operation === 'watch'
     if (
-      watching &&
-      (Object.keys(v).some(
-        (k) => !['operation', 'area', 'keys', 'prefix', 'id'].includes(k)
+      isWatch &&
+      (Object.keys(record).some(
+        (field) =>
+          !['operation', 'area', 'keys', 'prefix', 'id'].includes(field),
       ) ||
-        typeof v.id !== 'string' ||
-        v.id.length > 128 ||
-        !v.id)
-    )
-      throw fail('INVALID_ARGUMENT', 'ページからのストレージ購読が不正です')
-    let expanded = v?.keys
-    if (watching && v.keys === undefined) {
-      if (typeof v.prefix !== 'string')
-        throw fail('INVALID_ARGUMENT', 'watch の namespace が不正です')
-      if (v.prefix) segments(v.prefix)
-      expanded = [
+        typeof record.id !== 'string' ||
+        record.id.length === 0 ||
+        record.id.length > 128)
+    ) {
+      throw createStorageError(
+        'INVALID_ARGUMENT',
+        'ページからのストレージ購読が不正です',
+      )
+    }
+
+    let expandedKeys = record?.keys
+    if (isWatch && record.keys === undefined) {
+      if (typeof record.prefix !== 'string') {
+        throw createStorageError(
+          'INVALID_ARGUMENT',
+          'watch の namespace が不正です',
+        )
+      }
+      if (record.prefix) assertStorageSegments(record.prefix)
+      expandedKeys = [
         ...new Set(
           [...this.rules]
-            .filter((r) => r.area === v.area)
-            .flatMap((r) =>
-              [...r.watch].filter((k) => within(k, v.prefix as string))
-            )
+            .filter((rule) => rule.area === record.area)
+            .flatMap((rule) =>
+              [...rule.watch].filter((name) =>
+                isWithinNamespace(name, record.prefix as string),
+              ),
+            ),
         ),
       ]
     }
-    const request = parseRequest(
-      watching ? { area: v.area, operation: 'get', keys: expanded } : value
+
+    const parsed = parseStorageRequest(
+      isWatch
+        ? { area: record.area, operation: 'get', keys: expandedKeys }
+        : value,
     )
-    const operation = watching
+    const permission = isWatch
       ? 'watch'
-      : request.operation === 'get'
+      : parsed.operation === 'get'
         ? 'read'
         : 'write'
-    const rules = request.keys.map((k) =>
-      this.permission(request.area, k, operation)
+    const rules = parsed.keys.map((name) =>
+      this.requireRule(parsed.area, name, permission),
     )
+
     // Validate the whole batch before invoking a single write.
-    if (request.operation === 'set')
-      request.keys.forEach((k, i) =>
-        this.check(rules[i]!, k, request.values[k])
-      )
-    if (watching) {
-      if (!rules.length)
-        throw fail(
+    if (parsed.operation === 'set') {
+      parsed.keys.forEach((name, index) => {
+        const rule = rules[index]
+        if (rule) this.validateValue(rule, name, parsed.values[name])
+      })
+    }
+
+    if (isWatch) {
+      if (rules.length === 0) {
+        throw createStorageError(
           'ACCESS_DENIED',
-          'watch 用に公開しているストレージキーがありません'
+          'watch 用に公開しているストレージキーがありません',
         )
-      if (
-        this.subscriptions.size >= 256 &&
-        !this.subscriptions.has(v.id as string)
-      )
-        throw fail('QUOTA_EXCEEDED', 'ページからのストレージ購読が多すぎます')
-      const id = v.id as string
-      this.subscriptions.get(id)?.stop()
+      }
+      const watchId = record.id as string
+      if (this.subscriptions.size >= 256 && !this.subscriptions.has(watchId)) {
+        throw createStorageError(
+          'QUOTA_EXCEEDED',
+          'ページからのストレージ購読が多すぎます',
+        )
+      }
+      this.subscriptions.get(watchId)?.stop()
+
       const runtime = rules[0]?.runtime
       let registered = false
       const stop = runtime?.watch(
-        request.area,
+        parsed.area,
         '',
-        request.keys,
+        parsed.keys,
         (changes) => {
-          for (const c of changes) {
+          for (const change of changes) {
             try {
-              const rule = this.permission(request.area, c.key, 'watch')
-              this.permission(request.area, c.key, 'read')
-              this.check(rule, c.key, c.oldValue)
-              this.check(rule, c.key, c.newValue)
-              emit({ id, change: c })
+              const rule = this.requireRule(parsed.area, change.key, 'watch')
+              this.requireRule(parsed.area, change.key, 'read')
+              this.validateValue(rule, change.key, change.oldValue)
+              this.validateValue(rule, change.key, change.newValue)
+              emit({ id: watchId, change })
             } catch {
               /* Never leak rejected values or keys. */
             }
@@ -166,64 +214,92 @@ class Hub {
         },
         {
           onError: (error) => {
-            if (registered)
-              emit({ id, error: { code: error.code, message: error.message } })
+            if (registered) {
+              emit({
+                id: watchId,
+                error: { code: error.code, message: error.message },
+              })
+            }
           },
-        }
+        },
       )
-      if (!stop) throw fail('ACCESS_DENIED', 'ストレージの watch を使えません')
-      this.subscriptions.set(id, {
+      if (!stop) {
+        throw createStorageError(
+          'ACCESS_DENIED',
+          'ストレージの watch を使えません',
+        )
+      }
+
+      this.subscriptions.set(watchId, {
         stop,
-        keys: request.keys,
-        area: request.area,
+        keys: parsed.keys,
+        area: parsed.area,
         emit,
       })
       try {
         await stop.ready
       } catch (error) {
         stop()
-        if (this.subscriptions.get(id)?.stop === stop)
-          this.subscriptions.delete(id)
+        if (this.subscriptions.get(watchId)?.stop === stop) {
+          this.subscriptions.delete(watchId)
+        }
         throw error
       }
       registered = true
-      return { keys: request.keys }
+      return { keys: parsed.keys }
     }
-    if (!rules.length) return request.operation === 'get' ? {} : undefined
-    const result = await rules[0]!.runtime.execute(
-      request.area,
-      request.operation,
-      request.keys,
-      request.values
+
+    const [firstRule] = rules
+    if (!firstRule) {
+      return parsed.operation === 'get' ? {} : undefined
+    }
+
+    const result = await firstRule.runtime.execute(
+      parsed.area,
+      parsed.operation,
+      parsed.keys,
+      parsed.values,
     )
-    if (request.operation === 'get')
-      request.keys.forEach((k, i) =>
-        this.check(
-          rules[i]!,
-          k,
-          result && Object.hasOwn(result, k) ? result[k] : undefined
-        )
-      )
+    if (parsed.operation === 'get') {
+      parsed.keys.forEach((name, index) => {
+        const rule = rules[index]
+        if (rule) {
+          this.validateValue(
+            rule,
+            name,
+            result && Object.hasOwn(result, name) ? result[name] : undefined,
+          )
+        }
+      })
+    }
     return result
   }
 }
-export function expose<S>(
+
+export function exposeStorageToPage<S>(
   runtime: StorageRuntime,
   area: StorageArea,
   prefix: string,
   bridge: PageBridge,
-  policy: PageStoragePolicy<S>
+  policy: PageStoragePolicy<S>,
 ): Unsubscribe {
-  if (!serviceHosts.has(bridge))
-    throw fail('ACCESS_DENIED', '有効な ISOLATED world のブリッジが必要です')
-  if (runtime.mode() !== 'rpc')
-    throw fail(
-      'CONTEXT_UNAVAILABLE',
-      'ストレージの公開は ISOLATED world で行ってください'
+  if (!serviceHosts.has(bridge)) {
+    throw createStorageError(
+      'ACCESS_DENIED',
+      '有効な ISOLATED world のブリッジが必要です',
     )
+  }
+  if (runtime.mode() !== 'rpc') {
+    throw createStorageError(
+      'CONTEXT_UNAVAILABLE',
+      'ストレージの公開は ISOLATED world で行ってください',
+    )
+  }
+
   const expand = (names: readonly string[] = []) =>
-    new Set(names.map((k) => join(prefix, k)))
-  const rule: Rule = {
+    new Set(names.map((name) => joinStorageKey(prefix, name)))
+
+  const rule: ExposedRule = {
     runtime,
     area,
     read: expand(policy.read),
@@ -231,235 +307,295 @@ export function expose<S>(
     watch: expand(policy.watch),
     validate: {},
   }
-  for (const [k, fn] of Object.entries(policy.validate)) {
-    const full = join(prefix, k)
-    if (typeof fn !== 'function')
-      throw fail('INVALID_ARGUMENT', 'validator には関数を指定してください')
-    rule.validate[full] = fn as (value: unknown) => boolean
+
+  for (const [relativeKey, validator] of Object.entries(policy.validate)) {
+    const fullKey = joinStorageKey(prefix, relativeKey)
+    if (typeof validator !== 'function') {
+      throw createStorageError(
+        'INVALID_ARGUMENT',
+        'validator には関数を指定してください',
+      )
+    }
+    rule.validate[fullKey] = validator as (value: unknown) => boolean
   }
-  for (const k of new Set([...rule.read, ...rule.write, ...rule.watch]))
-    if (!Object.hasOwn(rule.validate, k))
-      throw fail(
+
+  for (const fullKey of new Set([...rule.read, ...rule.write, ...rule.watch])) {
+    if (!Object.hasOwn(rule.validate, fullKey)) {
+      throw createStorageError(
         'INVALID_ARGUMENT',
-        '公開するストレージキーにはすべて validator が必要です'
+        '公開するストレージキーにはすべて validator が必要です',
       )
-  for (const k of rule.watch)
-    if (!rule.read.has(k))
-      throw fail(
+    }
+  }
+  for (const fullKey of rule.watch) {
+    if (!rule.read.has(fullKey)) {
+      throw createStorageError(
         'INVALID_ARGUMENT',
-        'watch を許可するキーは read も許可してください'
+        'watch を許可するキーは read も許可してください',
       )
-  let hub = hubs.get(bridge)
+    }
+  }
+
+  let hub = storageHubs.get(bridge)
   if (!hub) {
-    hub = new Hub(bridge)
-    hubs.set(bridge, hub)
+    hub = new StoragePageHub(bridge)
+    storageHubs.set(bridge, hub)
   }
-  for (const other of hub.rules)
+
+  for (const existing of hub.rules) {
     if (
-      other.area === area &&
+      existing.area === area &&
       [...rule.read, ...rule.write, ...rule.watch].some(
-        (k) => other.read.has(k) || other.write.has(k) || other.watch.has(k)
+        (fullKey) =>
+          existing.read.has(fullKey) ||
+          existing.write.has(fullKey) ||
+          existing.watch.has(fullKey),
       )
-    )
-      throw fail('INVALID_ARGUMENT', 'ページへのストレージ公開が重複しています')
+    ) {
+      throw createStorageError(
+        'INVALID_ARGUMENT',
+        'ページへのストレージ公開が重複しています',
+      )
+    }
+  }
+
   hub.rules.add(rule)
   const host = hub
   return () => {
     if (!host.rules.delete(rule)) return
-    for (const [id, sub] of host.subscriptions)
-      if (sub.area === area && sub.keys.some((k) => rule.watch.has(k))) {
+    for (const [id, sub] of host.subscriptions) {
+      if (sub.area === area && sub.keys.some((name) => rule.watch.has(name))) {
         sub.stop()
         host.subscriptions.delete(id)
       }
-    if (!host.rules.size) {
-      host.stop()
-      hubs.delete(bridge)
+    }
+    if (host.rules.size === 0) {
+      host.stopService()
+      storageHubs.delete(bridge)
     }
   }
 }
+
+interface PageObserver {
+  area: StorageArea
+  prefix: string
+  keys?: string[]
+  callback: (changes: RawStorageChange[]) => void
+  id: string
+  snapshot: Record<string, unknown>
+  initialized: boolean
+  registration?: Promise<void>
+  onError: (cause: unknown) => void
+}
+
 export class PageStorage {
   private service: ServiceClient | undefined
-  private observers = new Set<{
-    area: StorageArea
-    prefix: string
-    keys?: string[]
-    callback(changes: Change[]): void
-    id: string
-    snapshot: Record<string, unknown>
-    initialized: boolean
-    registration?: Promise<void>
-    error(cause: unknown): void
-  }>()
+  private observers = new Set<PageObserver>()
   private stopEvents: Unsubscribe | undefined
   private stopReconnect: Unsubscribe | undefined
-  private pending = 0
+  private pendingRequests = 0
+
   constructor(private channel: string) {}
-  private client(): ServiceClient {
+
+  private getServiceClient(): ServiceClient {
     if (!this.service) {
-      this.service = serviceClients.get(PageClient.create(this.channel))!
+      const client = serviceClients.get(PageClient.create(this.channel))
+      if (!client) {
+        throw createStorageError(
+          'CONTEXT_UNAVAILABLE',
+          'ページのストレージブリッジを初期化できません',
+        )
+      }
+      this.service = client
       this.stopEvents = this.service.listen('storage', (raw) => {
-        const v = object(raw),
-          c = object(v?.change)
-        if (v?.error) {
-          const error = object(v.error)
-          for (const o of this.observers)
-            if (o.id === v.id)
-              o.error(
+        const record = asRecord(raw)
+        const change = asRecord(record?.change)
+        if (record?.error) {
+          const error = asRecord(record.error)
+          for (const observer of this.observers) {
+            if (observer.id === record.id) {
+              observer.onError(
                 new WebextError(
                   error?.code as WebextError['code'],
                   'storage.watch',
-                  String(error?.message)
-                )
+                  String(error?.message),
+                ),
               )
+            }
+          }
           return
         }
-        if (!v || !c || typeof c.key !== 'string') return
+        if (!record || !change || typeof change.key !== 'string') return
         try {
-          key(c.key)
-          assertJson(c, 'storage.page.watch')
+          assertStorageKey(change.key)
+          assertJsonValue(change, 'storage.page.watch')
         } catch {
           return
         }
-        for (const o of this.observers)
+        for (const observer of this.observers) {
           if (
-            o.id === v.id &&
-            within(c.key, o.prefix) &&
-            (!o.keys || o.keys.includes(c.key))
+            observer.id === record.id &&
+            isWithinNamespace(change.key, observer.prefix) &&
+            (!observer.keys || observer.keys.includes(change.key))
           ) {
-            if (c.newValue === undefined) delete o.snapshot[c.key]
-            else o.snapshot[c.key] = c.newValue
-            o.callback([c as Change])
+            if (change.newValue === undefined) {
+              delete observer.snapshot[change.key]
+            } else {
+              observer.snapshot[change.key] = change.newValue
+            }
+            observer.callback([change as unknown as RawStorageChange])
           }
+        }
       })
+
       this.stopReconnect = this.service.reconnect(() => {
-        for (const o of this.observers) {
-          o.registration = this.subscribe(o)
-          void o.registration.catch(o.error)
+        for (const observer of this.observers) {
+          observer.registration = this.subscribeObserver(observer)
+          void observer.registration.catch(observer.onError)
         }
       })
     }
     return this.service
   }
-  private release(): void {
-    if (this.pending || this.observers.size) return
+
+  private releaseIfIdle(): void {
+    if (this.pendingRequests > 0 || this.observers.size > 0) return
     this.stopEvents?.()
     this.stopReconnect?.()
     this.service?.dispose()
     this.service = undefined
   }
+
   async execute(
     area: StorageArea,
-    operation: Operation,
+    operation: StorageOperation,
     keys: string[],
-    values: Record<string, unknown> = {}
+    values: Record<string, unknown> = {},
   ): Promise<Record<string, unknown> | undefined> {
-    this.pending++
+    this.pendingRequests++
     try {
-      return (await this.client().request('storage', {
+      return (await this.getServiceClient().request('storage', {
         area,
         operation,
         keys,
         values,
       })) as Record<string, unknown> | undefined
     } finally {
-      this.pending--
-      this.release()
+      this.pendingRequests--
+      this.releaseIfIdle()
     }
   }
-  private async subscribe(
-    o: typeof this.observers extends Set<infer O> ? O : never
-  ): Promise<void> {
+
+  private async subscribeObserver(observer: PageObserver): Promise<void> {
     // watchAll has no schema at runtime. The privileged host expands a namespace.
-    const client = this.client()
-    const response = object(
-      await client.request('storage', {
+    const response = asRecord(
+      await this.getServiceClient().request('storage', {
         operation: 'watch',
-        area: o.area,
-        ...(o.keys ? { keys: o.keys } : { prefix: o.prefix }),
-        id: o.id,
-      })
+        area: observer.area,
+        ...(observer.keys
+          ? { keys: observer.keys }
+          : { prefix: observer.prefix }),
+        id: observer.id,
+      }),
     )
-    const selected = response?.keys
+    const selectedKeys = response?.keys
     if (
-      !Array.isArray(selected) ||
-      !selected.every((k) => typeof k === 'string' && within(k, o.prefix))
-    )
-      throw fail('VALIDATION_ERROR', 'ページの watch の応答が不正です')
-    if (!this.observers.has(o)) return
-    const snapshot: Record<string, unknown> = Object.assign(
-      Object.create(null),
-      await this.execute(o.area, 'get', selected)
-    )
-    if (!this.observers.has(o)) return
-    if (o.initialized) {
-      const changes: Change[] = []
-      for (const k of new Set([
-        ...Object.keys(o.snapshot),
-        ...Object.keys(snapshot),
-      ]))
-        if (!equal(o.snapshot[k], snapshot[k]))
-          changes.push({
-            key: k,
-            oldValue: o.snapshot[k],
-            newValue: snapshot[k],
-          })
-      if (changes.length) o.callback(changes)
+      !Array.isArray(selectedKeys) ||
+      !selectedKeys.every(
+        (name): name is string =>
+          typeof name === 'string' && isWithinNamespace(name, observer.prefix),
+      )
+    ) {
+      throw createStorageError(
+        'VALIDATION_ERROR',
+        'ページの watch の応答が不正です',
+      )
     }
-    o.snapshot = snapshot
-    o.initialized = true
+    if (!this.observers.has(observer)) return
+
+    const snapshot = Object.assign(
+      Object.create(null) as Record<string, unknown>,
+      await this.execute(observer.area, 'get', selectedKeys),
+    )
+    if (!this.observers.has(observer)) return
+
+    if (observer.initialized) {
+      const changes: RawStorageChange[] = []
+      for (const name of new Set([
+        ...Object.keys(observer.snapshot),
+        ...Object.keys(snapshot),
+      ])) {
+        if (!deepEqual(observer.snapshot[name], snapshot[name])) {
+          changes.push({
+            key: name,
+            oldValue: observer.snapshot[name],
+            newValue: snapshot[name],
+          })
+        }
+      }
+      if (changes.length > 0) observer.callback(changes)
+    }
+    observer.snapshot = snapshot
+    observer.initialized = true
   }
+
   watch(
     area: StorageArea,
     prefix: string,
-    keys: string[] | undefined,
-    callback: (changes: Change[]) => void,
-    options?: StorageWatchOptions
+    selectedKeys: string[] | undefined,
+    callback: (changes: RawStorageChange[]) => void,
+    options?: StorageWatchOptions,
   ): StorageSubscription {
-    const o: typeof this.observers extends Set<infer O> ? O : never = {
+    const observer: PageObserver = {
       area,
       prefix,
-      ...(keys ? { keys } : {}),
+      ...(selectedKeys ? { keys: selectedKeys } : {}),
       callback,
       id: crypto.randomUUID(),
       snapshot: {},
       initialized: false,
-      error: (cause) => {
-        if (!this.observers.has(o)) return
+      onError: (cause) => {
+        if (!this.observers.has(observer)) return
         stop()
         try {
-          options?.onError?.(nativeError('storage.watch', cause))
+          options?.onError?.(toWebextError('storage.watch', cause))
         } catch {
           /* Independent error observer. */
         }
       },
     }
-    this.observers.add(o)
-    o.registration = this.subscribe(o)
-    const stop = subscription(
+    this.observers.add(observer)
+    observer.registration = this.subscribeObserver(observer)
+
+    const stop = createSubscription(
       () => {
-        if (!this.observers.delete(o)) return
-        this.pending++
+        if (!this.observers.delete(observer)) return
+        this.pendingRequests++
         void (async () => {
           try {
             try {
-              await o.registration
+              await observer.registration
             } catch {
               /* Remove a possibly accepted watch. */
             }
-            await this.client().request('storage', {
+            await this.getServiceClient().request('storage', {
               operation: 'unwatch',
-              id: o.id,
+              id: observer.id,
             })
           } catch {
             /* The privileged peer may already be gone. */
           } finally {
-            this.pending--
-            this.release()
+            this.pendingRequests--
+            this.releaseIfIdle()
           }
         })()
       },
-      o.registration,
-      options
+      observer.registration,
+      {
+        operation: 'storage.watch',
+        cancelMessage: '準備が完了する前にストレージの購読が解除されました',
+        ...(options?.onError ? { onError: options.onError } : {}),
+      },
     )
     return stop
   }

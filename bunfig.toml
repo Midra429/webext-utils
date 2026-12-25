@@ -1,0 +1,97 @@
+#:schema https://json.schemastore.org/bunfig.json
+
+[lint]
+typeAware = true
+typeCheck = true
+ignorePatterns = ["dist/", "coverage/"]
+
+[lint.rules]
+# JavaScript
+"eqeqeq" = "error"
+"prefer-const" = "error"
+"no-unused-vars" = "error"
+"no-debugger" = "error"
+"no-console" = "warn"
+
+# Type Safety
+"@typescript-eslint/no-explicit-any" = "error"
+"@typescript-eslint/no-non-null-assertion" = "warn"
+"@typescript-eslint/no-unnecessary-type-assertion" = "error"
+
+# Public API
+"@typescript-eslint/explicit-module-boundary-types" = "error"
+
+# Imports / Exports
+"@typescript-eslint/consistent-type-imports" = [
+  "error",
+  { fixStyle = "inline-type-imports" },
+]
+"@typescript-eslint/consistent-type-exports" = [
+  "error",
+  { fixMixedExportsWithInlineTypeSpecifier = true },
+]
+"@typescript-eslint/no-import-type-side-effects" = "error"
+
+# Async / Error Handling
+"@typescript-eslint/no-floating-promises" = "error"
+"@typescript-eslint/no-misused-promises" = "error"
+"@typescript-eslint/only-throw-error" = "error"
+
+# Security
+"no-eval" = "error"
+"no-new-func" = "error"
+
+[[lint.overrides]]
+files = ["src/**"]
+rules = { "no-restricted-globals" = ["error", "Bun"], "no-restricted-imports" = ["error", { paths = ["bun"], patterns = ["bun:*"] }] }
+
+[[lint.overrides]]
+files = ["examples/**", "scripts/**", "tests/**"]
+rules = { "no-console" = "off" }
+
+[fmt]
+# printWidth = 80
+# tabWidth = 2
+# useTabs = false
+semi = false
+singleQuote = true
+# quoteProps = "as-needed"
+# jsxSingleQuote = false
+# trailingComma = "all"
+# bracketSpacing = true
+# objectWrap = "preserve"
+# bracketSameLine = false
+# arrowParens = "always"
+# requirePragma = false
+# insertPragma = false
+# checkIgnorePragma = false
+# proseWrap = "preserve"
+# htmlWhitespaceSensitivity = "css"
+# vueIndentScriptAndStyle = false
+# endOfLine = "lf"
+# embeddedLanguageFormatting = "auto"
+# singleAttributePerLine = false
+
+[fmt.sortImports]
+groups = [
+  "type-builtin",
+  "type-external",
+  ["type-internal", "type-subpath"],
+  ["type-parent", "type-sibling", "type-index"],
+
+  "builtin",
+  "external",
+  ["internal", "subpath"],
+  ["parent", "sibling", "index"],
+
+  "style",
+  "unknown",
+]
+# customGroups = []
+internalPattern = ["~/", "~~/", "@/", "@@/", "#"]
+# newlinesBetween = true
+# order = "asc"
+# ignoreCase = true
+sortSideEffects = true
+# partitionByComment = false
+# partitionByNewline = false

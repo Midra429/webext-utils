@@ -15,10 +15,10 @@
   },
   "scripts": {
     "build": "tsdown",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
     "test": "bun test tests",
-    "check": "biome check --error-on-warnings src tests scripts examples/*.ts examples/*.json tsdown.config.ts package.json tsconfig.json biome.json",
-    "test:types": "tsc -p tests/types/tsconfig.json && tsc -p tests/types/tsconfig.messaging-empty.json",
+    "check": "bun fmt --check && bun lint --max-warnings=0",
+    "test:types": "tsrs -p tests/types/tsconfig.json && tsrs -p tests/types/tsconfig.messaging-empty.json",
     "test:package": "bun run build && bun scripts/verify-package.ts",
     "test:browser": "bun scripts/test-browser.ts",
     "test:side-panel": "bun scripts/test-side-panel.ts",
@@ -74,10 +74,9 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
-    "@types/bun": "^1.4.4",
-    "tsdown": "^0.23.7",
-    "typescript": "^7.0.2"
+    "@types/bun": "^1.5.0",
+    "tsdown": "^0.23.12",
+    "tsrs": "^7.1.0"
   },
   "sideEffects": false,
   "keywords": [

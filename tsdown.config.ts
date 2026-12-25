@@ -13,6 +13,8 @@ export default defineConfig({
   platform: 'browser',
   target: 'es2022',
   fixedExtension: false,
-  dts: true,
+  dts: {
+    generator: 'tsrs',
+  },
   clean: true,
 })

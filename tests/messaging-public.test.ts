@@ -1,6 +1,10 @@
 import { expect, test } from 'bun:test'
 
-import { webextMessaging } from '../src/messaging'
+import {
+  createMessaging,
+  startMessagingBackground,
+  targets,
+} from '../src/messaging'
 import { NativeBus } from './helpers/messaging-native'
 
 test('public factories share handlers; dispose rejects pending calls and leaves no native listeners', async () => {
@@ -28,20 +32,23 @@ test('public factories share handlers; dispose rejects pending calls and leaves 
     })
   }
   type Messages = {
-    echo: { data: number; response: number }
-    hang: { data: void; response: void }
+    echo: (value: number) => number
+    hang: () => void
+    missing: () => string
   }
-  const a = webextMessaging<Messages>(),
-    b = webextMessaging<Messages>()
+  const a = createMessaging<Messages>()
+  const b = createMessaging<Messages>()
   let stop: () => void = () => {}
   try {
-    stop = webextMessaging.startBackground()
-    a.on('echo', (value) => value + 1)
-    await a.ready()
+    stop = startMessagingBackground()
+    const echoSub = a.on('echo', (value) => value + 1)
+    await echoSub.ready
     expect(() => b.on('echo', (value) => value)).toThrow()
     expect(await b.send('echo', 3)).toBe(4)
+    expect(await b.trySend('echo', 3)).toEqual({ delivered: true, value: 4 })
+    expect(await b.trySend('missing')).toEqual({ delivered: false })
     a.on('hang', () => new Promise(() => {}))
-    const pending = b.send('hang', undefined, { timeoutMs: 100 })
+    const pending = b.to(targets.background(), { timeoutMs: 100 }).send('hang')
     b.dispose()
     b.dispose()
     await expect(pending).rejects.toMatchObject({ code: 'TRANSPORT_CLOSED' })
@@ -51,7 +58,7 @@ test('public factories share handlers; dispose rejects pending calls and leaves 
     expect(() => b.on('echo', (value) => value)).toThrow()
     await expect(b.ready()).rejects.toMatchObject({ code: 'TRANSPORT_CLOSED' })
     a.dispose()
-    await webextMessaging<Messages>().ready()
+    await createMessaging<Messages>().ready()
     stop()
     expect(bg.onMessage.listeners.size).toBe(0)
     expect(bg.onConnect.listeners.size).toBe(0)

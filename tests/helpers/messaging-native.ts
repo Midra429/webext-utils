@@ -1,19 +1,19 @@
 import type { ContextInfo } from '../../src/context'
-import type { Port } from '../../src/messaging/port'
+import type { NativePort } from '../../src/internal/browser'
 
-import { Environment } from '../../src/messaging/environment'
+import { BrowserEnvironment } from '../../src/messaging/environment'
 
 export class Event<T extends (...args: never[]) => unknown> {
   listeners = new Set<T>()
-  addListener = (cb: T) => {
+  addListener = (cb: T): void => {
     this.listeners.add(cb)
   }
-  removeListener = (cb: T) => {
+  removeListener = (cb: T): void => {
     this.listeners.delete(cb)
   }
 }
 type Listener = (...args: unknown[]) => unknown
-class FakePort implements Port {
+class FakePort implements NativePort {
   name = '@midra/webext-utils/messaging/1'
   sender: unknown
   onMessage = new Event<(value: unknown) => void>()
@@ -39,7 +39,7 @@ class FakePort implements Port {
 export class NativeBus {
   records: Record<string, unknown> = {}
   realms: {
-    env: Environment
+    env: BrowserEnvironment
     api: Record<string, unknown>
     onMessage: Event<Listener>
     onConnect: Event<Listener>
@@ -48,17 +48,31 @@ export class NativeBus {
   ports: FakePort[] = []
   sends: unknown[] = []
   probes: unknown[] = []
-  storageError: unknown
-  requestError: unknown
+  storageError: Error | undefined
+  requestError: Error | undefined
   hangingProbe = false
   connects = 0
   onTabRemoved = new Event<Listener>()
   onTabUpdated = new Event<Listener>()
-  background: ReturnType<NativeBus['realm']> | undefined
+  background:
+    | {
+        env: BrowserEnvironment
+        api: Record<string, unknown>
+        onMessage: Event<Listener>
+        onConnect: Event<Listener>
+        nativeSender: Record<string, unknown>
+      }
+    | undefined
   realm(
     kind: ContextInfo['kind'] = 'extension-page',
-    meta: Record<string, unknown> = {}
-  ) {
+    meta: Record<string, unknown> = {},
+  ): {
+    env: BrowserEnvironment
+    api: Record<string, unknown>
+    onMessage: Event<Listener>
+    onConnect: Event<Listener>
+    nativeSender: Record<string, unknown>
+  } {
     const onMessage = new Event<Listener>()
     const onConnect = new Event<Listener>()
     const nativeSender: Record<string, unknown> = {
@@ -70,7 +84,7 @@ export class NativeBus {
       ...meta,
     }
     const record = {
-      env: new Environment(),
+      env: new BrowserEnvironment(),
       api: {} as Record<string, unknown>,
       onMessage,
       onConnect,
@@ -78,7 +92,7 @@ export class NativeBus {
     }
     const send = async (
       value: unknown,
-      destinations = this.realms.filter((r) => r !== record)
+      destinations = this.realms.filter((r) => r !== record),
     ) => {
       const message = value as Record<string, unknown>
       if (message.type === 'request') {
@@ -99,13 +113,13 @@ export class NativeBus {
           const result = cb(
             structuredClone(value),
             structuredClone(nativeSender),
-            (reply: unknown) => resolve(structuredClone(reply))
+            (reply: unknown) => resolve(structuredClone(reply)),
           )
           if (result === true) pending = true
         }
       if (!pending)
         throw Error(
-          'Could not establish connection. Receiving end does not exist.'
+          'Could not establish connection. Receiving end does not exist.',
         )
       return await response
     }
@@ -114,12 +128,14 @@ export class NativeBus {
       onMessage,
       onConnect,
       getURL: (path: string) => `chrome-extension://test-extension/${path}`,
-      getContexts: async () =>
-        this.realms.map((r) => ({
-          documentId: r.nativeSender.documentId,
-          ...((r.nativeSender.tab ?? {}) as object),
-          tabId: (r.nativeSender.tab as { id?: number })?.id,
-        })),
+      getContexts: () =>
+        Promise.resolve(
+          this.realms.map((r) => ({
+            documentId: r.nativeSender.documentId,
+            ...(r.nativeSender.tab ?? {}),
+            tabId: (r.nativeSender.tab as { id?: number })?.id,
+          })),
+        ),
       sendMessage: (value: unknown) => send(value),
       connect: () => {
         this.connects++
@@ -139,34 +155,36 @@ export class NativeBus {
       runtime,
       storage: {
         session: {
-          get: async () => {
-            if (this.storageError) throw this.storageError
-            return structuredClone(this.records)
+          get: () => {
+            if (this.storageError) return Promise.reject(this.storageError)
+            return Promise.resolve(structuredClone(this.records))
           },
-          set: async (values: Record<string, unknown>) => {
-            if (this.storageError) throw this.storageError
+          set: (values: Record<string, unknown>) => {
+            if (this.storageError) return Promise.reject(this.storageError)
             Object.assign(this.records, structuredClone(values))
+            return Promise.resolve()
           },
-          remove: async (key: string) => {
-            if (this.storageError) throw this.storageError
+          remove: (key: string) => {
+            if (this.storageError) return Promise.reject(this.storageError)
             delete this.records[key]
+            return Promise.resolve()
           },
         },
       },
       tabs: {
         onRemoved: this.onTabRemoved,
         onUpdated: this.onTabUpdated,
-        get: async (id: number) => {
+        get: (id: number) => {
           const tab = this.realms
             .map((r) => r.nativeSender.tab as { id?: number } | undefined)
             .find((t) => t?.id === id)
-          if (!tab) throw Error(`No tab with id: ${id}.`)
-          return structuredClone({ windowId: 0, ...tab })
+          if (!tab) return Promise.reject(Error(`No tab with id: ${id}.`))
+          return Promise.resolve(structuredClone({ windowId: 0, ...tab }))
         },
         sendMessage: async (
           tabId: number,
           value: unknown,
-          options: { frameId?: number; documentId?: string }
+          options: { frameId?: number; documentId?: string },
         ) =>
           send(
             value,
@@ -178,7 +196,7 @@ export class NativeBus {
                   ? r.nativeSender.documentId === options.documentId
                   : r.nativeSender.frameId === options.frameId)
               )
-            })
+            }),
           ),
       },
     }
@@ -196,7 +214,11 @@ export class NativeBus {
         path.at(-1) ?? ''
       ]
       return typeof method === 'function'
-        ? (...args) => method.apply(receiver, args)
+        ? (...args) =>
+            (method as (...methodArgs: unknown[]) => unknown).apply(
+              receiver,
+              args,
+            )
         : undefined
     }
     const context = (
@@ -206,7 +228,10 @@ export class NativeBus {
           ? { kind, world: 'ISOLATED', source: 'native' }
           : { kind, source: 'native' }
     ) as ContextInfo
-    record.env.context = { get: () => context, resolve: async () => context }
+    record.env.context = {
+      get: () => context,
+      resolve: () => Promise.resolve(context),
+    }
     this.realms.push(record)
     if (kind === 'background') this.background = record
     return record

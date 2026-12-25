@@ -11,7 +11,7 @@ import type {
   StorageOptions,
 } from './types'
 
-import { createStorage, current } from './client'
+import { createStorageClient, currentStorageRuntime } from './client'
 
 export type { ErrorCode, WebextErrorOptions } from '../internal/errors'
 export type { JsonValue } from '../internal/json'
@@ -49,48 +49,41 @@ export { WebextError, isWebextError } from '../internal/errors'
  *
  * @example
  * ```ts
- * import { webextStorage } from '@midra/webext-utils/storage'
+ * import { createStorage } from '@midra/webext-utils/storage'
  *
- * const storage = webextStorage<{
+ * const storage = createStorage<{
  *   'settings.theme': 'light' | 'dark'
  *   'settings.fontSize': number
  * }>()
  *
  * await storage.set('settings.theme', 'dark')
- * const theme = await storage.get('settings.theme') // 'light' | 'dark' | undefined
+ * const theme = await storage.get('settings.theme', 'light') // 'light' | 'dark'
  * ```
  */
-function create<S extends { [K in keyof S]: JsonValue }>(
-  options?: StorageOptions<S>
+export function createStorage<S extends { [K in keyof S]: JsonValue }>(
+  options?: StorageOptions<S>,
 ): StorageClient<S> {
-  return createStorage(options)
+  return createStorageClient(options)
 }
 
 /**
  * Background で、Content Script からのストレージ操作を受け付けます。
  *
  * Content Script（または MAIN world）からストレージを使う場合に必要です。
- * Background のスクリプトの最上位で、`webextMessaging.startBackground()` の後、
- * 最初の `await` より前に呼び出してください。
+ * Background のスクリプトの最上位で、最初の `await` より前に呼び出してください。
+ * 内部で必要なメッセージルーターが未起動の場合は自動的に確保します。
  *
  * @returns 登録を解除する関数
  *
  * @example
  * ```ts
- * webextMessaging.startBackground()
- * webextStorage.startBackground({ contentScriptAccess: { session: true } })
+ * import { startStorageBackground } from '@midra/webext-utils/storage'
+ *
+ * startStorageBackground({ contentScriptAccess: { session: true } })
  * ```
  */
-function startBackground(options?: StorageBackgroundOptions): Unsubscribe {
-  return current().startBackground(options)
+export function startStorageBackground(
+  options?: StorageBackgroundOptions,
+): Unsubscribe {
+  return currentStorageRuntime().startBackground(options)
 }
-
-/**
- * 型付きのストレージクライアントを作成する関数です。
- *
- * `webextStorage<Schema>(options?)` でクライアントを作成し、
- * `webextStorage.startBackground()` で Background の受付を開始します。
- */
-export const webextStorage: typeof create & {
-  startBackground: typeof startBackground
-} = Object.assign(create, { startBackground })

@@ -1,4 +1,3 @@
-import type { PageBridge } from '../src/messaging'
 import type { StorageBackgroundOptions } from '../src/storage'
 
 import { describe, expect, test } from 'bun:test'
@@ -7,8 +6,8 @@ import { MessageHub } from '../src/messaging/hub'
 import { IsolatedBridge } from '../src/messaging/page/bridge'
 import { PageClient } from '../src/messaging/page/client'
 import { PageEnvironment } from '../src/messaging/page/wire'
-import { createStorage } from '../src/storage/client'
-import { expose } from '../src/storage/page-bridge'
+import { createStorageClient as createStorage } from '../src/storage/client'
+import { exposeStorageToPage as expose } from '../src/storage/page-bridge'
 import { StorageRuntime } from '../src/storage/runtime'
 import { NativeBus } from './helpers/messaging-native'
 import { StorageNative } from './helpers/storage-native'
@@ -50,12 +49,12 @@ function setup(options?: StorageBackgroundOptions) {
   const bgRuntime = new StorageRuntime(
     bgEnv.env,
     () => bg,
-    () => native.locks.manager
+    () => native.locks.manager,
   )
   const csRuntime = new StorageRuntime(
     csEnv.env,
     () => cs,
-    () => native.locks.manager
+    () => native.locks.manager,
   )
   let stopStorage = bgRuntime.startBackground(options)
   const trusted = createStorage<Schema>({}, () => bgRuntime),
@@ -111,7 +110,7 @@ describe('final review subscription registration and lifecycle', () => {
         () => {
           throw Error('must not deliver')
         },
-        { onError: (e) => errors.push(e.code) }
+        { onError: (e) => errors.push(e.code) },
       )
       await expect(stop.ready).rejects.toMatchObject({ code })
       await s.content.set('settings.theme', 'dark')
@@ -217,7 +216,7 @@ describe('final review subscription registration and lifecycle', () => {
           area === 'session' &&
           method === 'set' &&
           Object.keys(arg as object).some((k) =>
-            k.startsWith('__webext_utils_messaging_v1__:')
+            k.startsWith('__webext_utils_messaging_v1__:'),
           )
         )
           throw Error('permission denied')
@@ -245,16 +244,16 @@ describe('final review subscription registration and lifecycle', () => {
     stop()
     await s.cleanup()
   })
-  test('selected RPC watchAll excludes another schema and nested legacy data', async () => {
+  test('selected RPC watchMany excludes another schema and nested legacy data', async () => {
     const s = setup(),
       events: unknown[] = []
     const stop = s.content
       .namespace('settings')
-      .watchAll(['theme'], (c) => events.push(c))
+      .watchMany(['theme'], (c) => events.push(c))
     await stop.ready
     const other = createStorage<{ 'settings.count': number }>(
       {},
-      () => s.bgRuntime
+      () => s.bgRuntime,
     )
     await other.set('settings.count', 42)
     s.native.emit({ 'settings.old.nested': { newValue: true } }, 'local')
@@ -283,7 +282,7 @@ describe('final review subscription registration and lifecycle', () => {
       runtime = new StorageRuntime(
         native.env,
         () => realm,
-        () => s.native.locks.manager
+        () => s.native.locks.manager,
       )
     const fresh = createStorage<Schema>({}, () => runtime)
     const stop = fresh.watch('settings.theme', (c) => events.push(c))
@@ -292,7 +291,7 @@ describe('final review subscription registration and lifecycle', () => {
     await tick()
     await tick()
     expect(
-      Object.values(s.native.data.session[metadata] as object)
+      Object.values(s.native.data.session[metadata] as object),
     ).toHaveLength(1)
     await s.trusted.set('settings.theme', 'dark')
     await tick()
@@ -325,18 +324,20 @@ describe('final review subscription registration and lifecycle', () => {
             instanceId: `dead${i}`,
           },
         },
-      ])
+      ]),
     )
     const stop = s.content.watch('settings.theme', () => {})
     await stop.ready
     expect(Object.keys(s.native.data.session[metadata] as object)).toHaveLength(
-      1
+      1,
     )
     // All records now deliberately name the same living endpoint. Capacity is
     // genuine, so liveness pruning must preserve them and report quota.
-    const live = Object.values(s.native.data.session[metadata] as object)[0]
+    const [live] = Object.values(
+      s.native.data.session[metadata] as Record<string, unknown>,
+    )
     s.native.data.session[metadata] = Object.fromEntries(
-      Array.from({ length: 1024 }, () => [crypto.randomUUID(), live])
+      Array.from({ length: 1024 }, () => [crypto.randomUUID(), live]),
     )
     const denied = s.content.watch('settings.language', () => {})
     await expect(denied.ready).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
@@ -350,22 +351,23 @@ describe('Content Script storage RPC', () => {
     const s = setup()
     await s.content.set('settings.theme', 'dark')
     expect(
-      await s.content.getMany(['settings.theme', 'settings.language'])
+      await s.content.getMany(['settings.theme', 'settings.language']),
     ).toEqual({ 'settings.theme': 'dark', 'settings.language': undefined })
     expect(
       s.bus.sends.some(
-        (v) => (v as { name: string }).name === '__webext_utils__storage_rpc_v1'
-      )
+        (v) =>
+          (v as { name: string }).name === '__webext_utils__storage_rpc_v1',
+      ),
     ).toBe(true)
     await expect(
       createStorage<Schema>({ area: 'session' }, () => s.csRuntime).set(
         'settings.theme',
-        'dark'
-      )
+        'dark',
+      ),
     ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
     expect(s.native.data.session['settings.theme']).toBeUndefined()
     await expect(
-      s.content.migrate({ version: 0, steps: {} })
+      s.content.migrate({ version: 0, steps: {} }),
     ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
     await s.content.remove('settings.theme')
     expect(await s.content.get('settings.theme')).toBeUndefined()
@@ -378,7 +380,7 @@ describe('Content Script storage RPC', () => {
     })
     const session = createStorage<Schema>(
       { area: 'session' },
-      () => s.csRuntime
+      () => s.csRuntime,
     )
     await session.set('settings.theme', 'dark')
     expect(await session.get('settings.theme')).toBe('dark')
@@ -440,7 +442,7 @@ describe('Content Script storage RPC', () => {
     let held = false
     s.bg.send = async (...args: Parameters<typeof send>) => {
       // Hold the first change delivery, as a tab that stopped responding would.
-      if (!held && Array.isArray(args[1]) && args[1].length) {
+      if (!held && Array.isArray(args[0]?.data) && args[0].data.length) {
         held = true
         await hung
       }
@@ -471,9 +473,7 @@ describe('Content Script storage RPC', () => {
     expect(s.bus.connects).toBe(before)
     await s.trusted.set('settings.theme', 'dark')
     await tick()
-    expect(events).toEqual([
-      { key: 'settings.theme', oldValue: undefined, newValue: 'dark' },
-    ])
+    expect(events).toEqual([{ oldValue: undefined, newValue: 'dark' }])
     expect(s.bus.connects).toBeGreaterThan(before)
     stop()
     await tick()
@@ -515,22 +515,57 @@ describe('Content Script storage RPC', () => {
   test('page-marked requests cannot access internal storage service', async () => {
     const s = setup()
     await expect(
-      s.cs.send(
-        '__webext_utils__storage_rpc_v1',
-        {
+      s.cs.send({
+        name: '__webext_utils__storage_rpc_v1',
+        data: {
           area: 'session',
           operation: 'get',
           keys: ['settings.secret'],
           values: {},
         },
-        { target: { context: 'background' } },
-        'send',
-        new Set(),
-        true,
-        true
-      )
+        target: { context: 'background' },
+        mode: 'send',
+        fromPage: true,
+        internal: true,
+      }),
     ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
     await s.cleanup()
+  })
+  test('startStorageBackground automatically ensures messaging router without explicit startMessagingBackground', async () => {
+    const native = new StorageNative()
+    const bus = new NativeBus()
+    const bgEnv = bus.realm('background')
+    const csEnv = bus.realm('content-script', {
+      tab: { id: 7, windowId: 2 },
+      frameId: 0,
+      documentId: 'doc',
+    })
+    for (const env of [bgEnv, csEnv]) {
+      env.api.storage = { ...native.api, onChanged: native.onChanged }
+    }
+    const bgHub = new MessageHub(bgEnv.env)
+    const csHub = new MessageHub(csEnv.env)
+    const bgRuntime = new StorageRuntime(
+      bgEnv.env,
+      () => bgHub,
+      () => native.locks.manager,
+    )
+    const csRuntime = new StorageRuntime(
+      csEnv.env,
+      () => csHub,
+      () => native.locks.manager,
+    )
+    const content = createStorage<Schema>({}, () => csRuntime)
+    const stopStorage = bgRuntime.startBackground()
+    try {
+      await content.set('settings.theme', 'dark')
+      expect(await content.get('settings.theme')).toBe('dark')
+    } finally {
+      stopStorage()
+    }
+    expect(bgEnv.onMessage.listeners.size).toBe(0)
+    expect(bgEnv.onConnect.listeners.size).toBe(0)
+    bus.disconnect()
   })
 })
 describe('MAIN storage policy', () => {
@@ -545,7 +580,7 @@ describe('MAIN storage policy', () => {
         fromPage: {},
         toPage: {},
       },
-      surface
+      surface,
     )
     const policy = {
       read: ['theme', 'language'] as const,
@@ -626,8 +661,8 @@ describe('MAIN storage policy', () => {
       await tick()
       await tick()
       expect(events).toEqual([
-        { key: 'app.toString', oldValue: undefined, newValue: 'saved' },
-        { key: 'app.toString', oldValue: 'saved', newValue: undefined },
+        { oldValue: undefined, newValue: 'saved' },
+        { oldValue: 'saved', newValue: undefined },
       ])
       expect(await page.get('app.toString')).toBeUndefined()
     } finally {
@@ -652,7 +687,7 @@ describe('MAIN storage policy', () => {
           method === 'set' &&
           Object.hasOwn(
             arg as object,
-            '__webext_utils__storage_subscriptions_v1'
+            '__webext_utils__storage_subscriptions_v1',
           )
         )
           throw Error('QUOTA_BYTES')
@@ -676,7 +711,7 @@ describe('MAIN storage policy', () => {
     const s = pageSetup(),
       errors: string[] = [],
       events: unknown[] = []
-    const stop = s.page.watchAll(['settings.theme'], (c) => events.push(c), {
+    const stop = s.page.watchMany(['settings.theme'], (c) => events.push(c), {
       onError: (e) => errors.push(e.code),
     })
     const lifecycle = (type: string) => {
@@ -712,11 +747,14 @@ describe('MAIN storage policy', () => {
           code: 'ACCESS_DENIED',
         })
       await expect(
-        s.page.setMany({ 'settings.theme': 'light', 'settings.language': 'en' })
+        s.page.setMany({
+          'settings.theme': 'light',
+          'settings.language': 'en',
+        }),
       ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
       expect(await s.trusted.get('settings.theme')).toBe('dark')
       await expect(
-        s.page.set('settings.theme', 'bad' as 'dark')
+        s.page.set('settings.theme', 'bad' as 'dark'),
       ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
       s.native.data.local['settings.theme'] = 123
       await expect(s.page.get('settings.theme')).rejects.toMatchObject({
@@ -726,10 +764,10 @@ describe('MAIN storage policy', () => {
         createStorage<Schema>({
           area: 'session',
           bridge: { channel: 'storage-public' },
-        }).get('settings.theme')
+        }).get('settings.theme'),
       ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
       await expect(
-        s.page.migrate({ version: 0, steps: {} })
+        s.page.migrate({ version: 0, steps: {} }),
       ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
       expect(() => s.page.exposeToPage(s.bridge, { validate: {} })).toThrow()
       await s.page.remove('settings.theme') // removal does not validate the old value
@@ -756,7 +794,7 @@ describe('MAIN storage policy', () => {
       ])
       s.native.emit(
         { 'settings.theme': { oldValue: 'dark', newValue: 'invalid' } },
-        'local'
+        'local',
       )
       await tick()
       expect(events).toHaveLength(1)
@@ -799,8 +837,8 @@ describe('MAIN storage policy', () => {
       await tick()
       await tick()
       expect(events).toEqual([
-        { key: 'settings.theme', oldValue: undefined, newValue: 'dark' },
-        { key: 'settings.theme', oldValue: 'dark', newValue: 'light' },
+        { oldValue: undefined, newValue: 'dark' },
+        { oldValue: 'dark', newValue: 'light' },
       ])
       await s.trusted.remove('settings.theme')
       await tick()
@@ -844,28 +882,28 @@ describe('MAIN storage policy', () => {
         expose(s.csRuntime, 'local', 'settings', s.bridge, {
           read: ['secret'],
           validate: {},
-        })
+        }),
       ).toThrow()
       expect(() =>
         expose(s.csRuntime, 'local', 'settings', s.bridge, {
           watch: ['secret'],
           validate: { secret: (v): v is string => typeof v === 'string' },
-        })
+        }),
       ).toThrow()
       expect(() =>
         expose(s.csRuntime, 'local', 'settings', s.bridge, {
           read: ['theme'],
           validate: { theme: (v): v is string => typeof v === 'string' },
-        })
+        }),
       ).toThrow()
       expect(() =>
         expose(
           s.csRuntime,
           'local',
           'settings',
-          { dispose() {} } as PageBridge,
-          { validate: {} }
-        )
+          { dispose() {} },
+          { validate: {} },
+        ),
       ).toThrow()
     } finally {
       await s.finish()

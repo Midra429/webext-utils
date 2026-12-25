@@ -1,4 +1,35 @@
 /**
+ * {@link WebextError} の種類を表すエラーコード一覧です。
+ *
+ * 型定義とランタイム検証の単一ソースとして利用します。
+ */
+export const ERROR_CODES = [
+  'UNSUPPORTED_OPERATION',
+  'PERMISSION_DENIED',
+  'NO_RECEIVER',
+  'AMBIGUOUS_TARGET',
+  'TIMEOUT',
+  'CONTEXT_UNAVAILABLE',
+  'INVALID_ARGUMENT',
+  'SERIALIZATION_ERROR',
+  'VALIDATION_ERROR',
+  'ACCESS_DENIED',
+  'HANDLER_ERROR',
+  'TRANSPORT_CLOSED',
+  'ROUTER_UNAVAILABLE',
+  'MIGRATION_FAILED',
+  'SCHEMA_TOO_NEW',
+  'MIGRATION_CONFLICT',
+  'TAB_NOT_FOUND',
+  'WINDOW_NOT_FOUND',
+  'QUOTA_EXCEEDED',
+  'USER_GESTURE_REQUIRED',
+  'NATIVE_ERROR',
+] as const
+
+const ERROR_CODE_SET: ReadonlySet<string> = new Set(ERROR_CODES)
+
+/**
  * {@link WebextError} の種類を表すコードです。
  *
  * | コード | 主な原因 |
@@ -15,7 +46,7 @@
  * | `AMBIGUOUS_TARGET` | 単一宛先の送信で、複数の受信ハンドラーが一致した |
  * | `TIMEOUT` | 期限内に応答がなかった |
  * | `TRANSPORT_CLOSED` | 通信路が閉じた、または解除・破棄された |
- * | `ROUTER_UNAVAILABLE` | Background で `startBackground()` が登録されていない |
+ * | `ROUTER_UNAVAILABLE` | Background のルーターが起動していない |
  * | `HANDLER_ERROR` | 受信ハンドラーが例外を投げた |
  * | `MIGRATION_FAILED` | 移行ステップが例外を投げた |
  * | `SCHEMA_TOO_NEW` | 保存済みのスキーマが移行計画より新しい |
@@ -24,28 +55,12 @@
  * | `QUOTA_EXCEEDED` | 容量・件数・頻度の上限を超えた |
  * | `NATIVE_ERROR` | 上記に分類できないブラウザ API の失敗（`cause` に元のエラー） |
  */
-export type ErrorCode =
-  | 'UNSUPPORTED_OPERATION'
-  | 'PERMISSION_DENIED'
-  | 'NO_RECEIVER'
-  | 'AMBIGUOUS_TARGET'
-  | 'TIMEOUT'
-  | 'CONTEXT_UNAVAILABLE'
-  | 'INVALID_ARGUMENT'
-  | 'SERIALIZATION_ERROR'
-  | 'VALIDATION_ERROR'
-  | 'ACCESS_DENIED'
-  | 'HANDLER_ERROR'
-  | 'TRANSPORT_CLOSED'
-  | 'ROUTER_UNAVAILABLE'
-  | 'MIGRATION_FAILED'
-  | 'SCHEMA_TOO_NEW'
-  | 'MIGRATION_CONFLICT'
-  | 'TAB_NOT_FOUND'
-  | 'WINDOW_NOT_FOUND'
-  | 'QUOTA_EXCEEDED'
-  | 'USER_GESTURE_REQUIRED'
-  | 'NATIVE_ERROR'
+export type ErrorCode = (typeof ERROR_CODES)[number]
+
+/** 値が有効な {@link ErrorCode} かどうかを判定します。 */
+export function isErrorCode(value: unknown): value is ErrorCode {
+  return typeof value === 'string' && ERROR_CODE_SET.has(value)
+}
 
 /** {@link WebextError} の追加オプションです。 */
 export interface WebextErrorOptions {
@@ -89,7 +104,7 @@ export class WebextError extends Error {
     /** 失敗した操作の名前です（例: `'sidePanel.open'`, `'storage'`）。 */
     readonly operation: string,
     message: string,
-    options?: WebextErrorOptions
+    options?: WebextErrorOptions,
   ) {
     super(message, options)
     this.details = options?.details
@@ -109,34 +124,46 @@ export function isWebextError(error: unknown): error is WebextError {
 }
 
 /** 任意の例外を `WebextError` に変換します（既に `WebextError` ならそのまま）。 */
-export function nativeError(operation: string, cause: unknown): WebextError {
+export function toWebextError(operation: string, cause: unknown): WebextError {
   return isWebextError(cause)
     ? cause
     : new WebextError(
         'NATIVE_ERROR',
         operation,
         `ブラウザ API の呼び出しに失敗しました: ${operation}`,
-        { cause }
+        { cause },
       )
 }
+
+const GESTURE_PATTERN =
+  /(?:user gesture|user action|user activation|user input handler)/i
+const PERMISSION_PATTERN = /(?:permission|access denied|not allowed)/i
+const TAB_PATTERN = /(?:no tab with id|invalid tab id)/i
+const WINDOW_PATTERN = /(?:no window with id|invalid window id)/i
+const QUOTA_PATTERN = /(?:quota|MAX_WRITE|MAX_ITEMS|exceed.*(?:bytes|storage))/i
 
 /** ブラウザのエラーメッセージから代表的な {@link ErrorCode} を推定します。 */
 export function classifyNativeError(
   cause: unknown,
-  fallback: ErrorCode = 'NATIVE_ERROR'
+  fallback: ErrorCode = 'NATIVE_ERROR',
 ): ErrorCode {
   const message = cause instanceof Error ? cause.message : String(cause)
-  if (GESTURE.test(message)) return 'USER_GESTURE_REQUIRED'
-  if (PERMISSION.test(message)) return 'PERMISSION_DENIED'
-  if (TAB.test(message)) return 'TAB_NOT_FOUND'
-  if (WINDOW.test(message)) return 'WINDOW_NOT_FOUND'
-  if (QUOTA.test(message)) return 'QUOTA_EXCEEDED'
+  if (GESTURE_PATTERN.test(message)) return 'USER_GESTURE_REQUIRED'
+  if (PERMISSION_PATTERN.test(message)) return 'PERMISSION_DENIED'
+  if (TAB_PATTERN.test(message)) return 'TAB_NOT_FOUND'
+  if (WINDOW_PATTERN.test(message)) return 'WINDOW_NOT_FOUND'
+  if (QUOTA_PATTERN.test(message)) return 'QUOTA_EXCEEDED'
   return fallback
 }
 
-const GESTURE =
-  /(?:user gesture|user action|user activation|user input handler)/i
-const PERMISSION = /(?:permission|access denied|not allowed)/i
-const TAB = /(?:no tab with id|invalid tab id)/i
-const WINDOW = /(?:no window with id|invalid window id)/i
-const QUOTA = /(?:quota|MAX_WRITE|MAX_ITEMS|exceed.*(?:bytes|storage))/i
+/** ブラウザ API の例外を分類して `WebextError` に変換します。 */
+export function toClassifiedError(
+  operation: string,
+  cause: unknown,
+): WebextError {
+  if (isWebextError(cause)) return cause
+  const message = cause instanceof Error ? cause.message : String(cause)
+  return new WebextError(classifyNativeError(cause), operation, message, {
+    cause,
+  })
+}

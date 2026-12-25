@@ -58,7 +58,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.4'
+          bun-version: '1.5.0'
           no-cache: true
 
       - name: Bump package version
@@ -97,12 +97,12 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Check formatting and lint
-        run: bun run check
-
       # Examples and integration fixtures resolve the package's built exports.
       - name: Build and verify package
         run: bun run test:package
+
+      - name: Check formatting and lint
+        run: bun run check
 
       - name: Check types
         run: |

@@ -1,7 +1,7 @@
 import type { StorageArea } from '../../src/storage'
 
-import { object } from '../../src/internal/browser'
-import { Environment } from '../../src/messaging/environment'
+import { asRecord } from '../../src/internal/browser'
+import { BrowserEnvironment } from '../../src/messaging/environment'
 import { Event } from './messaging-native'
 
 export class TestLocks {
@@ -15,7 +15,7 @@ export class TestLocks {
       })()
       this.queues.set(
         name,
-        task.catch(() => {})
+        task.catch(() => {}),
       )
       return await task
     },
@@ -39,73 +39,77 @@ export class StorageNative {
       Object.fromEntries(
         ['get', 'set', 'remove'].map((method) => [
           method,
-          async (arg: unknown) => {
-            this.calls.push({ area, method, arg: structuredClone(arg) })
-            this.failure?.(area, method, arg, this.calls.length)
-            const saved = this.data[area]
-            if (method === 'get') {
-              const names =
-                arg === null
-                  ? Object.keys(saved)
-                  : typeof arg === 'string'
-                    ? [arg]
-                    : (arg as string[])
-              return structuredClone(
-                Object.fromEntries(
-                  names
-                    .filter((k) => Object.hasOwn(saved, k))
-                    .map((k) => [k, saved[k]])
+          (arg: unknown) =>
+            Promise.resolve().then(() => {
+              this.calls.push({ area, method, arg: structuredClone(arg) })
+              this.failure?.(area, method, arg, this.calls.length)
+              const saved = this.data[area]
+              if (method === 'get') {
+                const names =
+                  arg === null
+                    ? Object.keys(saved)
+                    : typeof arg === 'string'
+                      ? [arg]
+                      : (arg as string[])
+                return structuredClone(
+                  Object.fromEntries(
+                    names
+                      .filter((k) => Object.hasOwn(saved, k))
+                      .map((k) => [k, saved[k]]),
+                  ),
                 )
-              )
-            }
-            const changes: Record<string, unknown> = {}
-            if (method === 'set') {
-              for (const [k, v] of Object.entries(object(arg)!)) {
-                changes[k] = {
-                  oldValue: Object.hasOwn(saved, k) ? saved[k] : undefined,
-                  newValue: v,
-                }
-                saved[k] = structuredClone(v)
               }
-            } else {
-              for (const k of typeof arg === 'string'
-                ? [arg]
-                : (arg as string[])) {
-                changes[k] = {
-                  oldValue: Object.hasOwn(saved, k) ? saved[k] : undefined,
+              const changes: Record<string, unknown> = {}
+              if (method === 'set') {
+                for (const [k, v] of Object.entries(asRecord(arg) ?? {})) {
+                  changes[k] = {
+                    oldValue: Object.hasOwn(saved, k) ? saved[k] : undefined,
+                    newValue: v,
+                  }
+                  saved[k] = structuredClone(v)
                 }
-                delete saved[k]
+              } else {
+                for (const k of typeof arg === 'string'
+                  ? [arg]
+                  : (arg as string[])) {
+                  changes[k] = {
+                    oldValue: Object.hasOwn(saved, k) ? saved[k] : undefined,
+                  }
+                  delete saved[k]
+                }
               }
-            }
-            this.emit(changes, area)
-          },
-        ])
+              this.emit(changes, area)
+            }),
+        ]),
       ),
-    ])
+    ]),
   )
   emit(changes: unknown, area: StorageArea): void {
     for (const cb of this.onChanged.listeners) cb(changes, area)
   }
-  env(): Environment {
-    const env = new Environment()
+  env(): BrowserEnvironment {
+    const env = new BrowserEnvironment()
     env.context = {
       get: () => ({ kind: 'extension-page', source: 'native' }),
-      resolve: async () => ({ kind: 'extension-page', source: 'native' }),
+      resolve: () =>
+        Promise.resolve({ kind: 'extension-page', source: 'native' }),
     }
     const api = { storage: { ...this.api, onChanged: this.onChanged } }
     env.value = (...path) => {
       if (path[0] === 'storage' && path[2] === 'QUOTA_BYTES')
         return path[1] === 'sync' ? 102400 : 10485760
       let value: unknown = api
-      for (const k of path) value = object(value)?.[k]
+      for (const k of path) value = asRecord(value)?.[k]
       return value
     }
     env.method = (...path) => {
       let receiver: unknown = api
-      for (const k of path.slice(0, -1)) receiver = object(receiver)?.[k]
-      const fn = object(receiver)?.[path.at(-1)!]
+      for (const k of path.slice(0, -1)) receiver = asRecord(receiver)?.[k]
+      const key = path.at(-1)
+      const fn = key === undefined ? undefined : asRecord(receiver)?.[key]
       return typeof fn === 'function'
-        ? (...args) => fn.apply(receiver, args)
+        ? (...args) =>
+            (fn as (...methodArgs: unknown[]) => unknown).apply(receiver, args)
         : undefined
     }
     return env

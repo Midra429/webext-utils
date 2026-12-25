@@ -5,8 +5,8 @@
  *
  * @example
  * ```ts
- * const stop = messaging.on('ping', () => 'pong')
- * stop() // 受信を停止
+ * const stop = onSidePanelOpened(({ windowId }) => console.log(windowId))
+ * stop() // 購読を解除
  * ```
  */
 export type Unsubscribe = () => void

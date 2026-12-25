@@ -49,7 +49,7 @@ const expected = new Set(
           'messaging:isolated',
           'messaging:background-view',
           'messaging:background-content',
-        ]
+        ],
 )
 const results = new Map<string, unknown>()
 let complete!: () => void
@@ -63,8 +63,8 @@ const server = Bun.serve({
     if (new URL(request.url).pathname === '/ready-for-popout') {
       return Response.json(
         [...expected].every(
-          (name) => name === 'popout' || name === 'popout-before-verify'
-        )
+          (name) => name === 'popout' || name === 'popout-before-verify',
+        ),
       )
     }
     if (new URL(request.url).pathname === '/report') {
@@ -79,7 +79,7 @@ const server = Bun.serve({
     }
     return new Response(
       '<!doctype html><title>Associated tab fixture</title><p>Context fixture</p>',
-      { headers: { 'Content-Type': 'text/html' } }
+      { headers: { 'Content-Type': 'text/html' } },
     )
   },
 })
@@ -102,18 +102,22 @@ try {
     format: 'iife',
     define: { TEST_ORIGIN: JSON.stringify(origin) },
   })
-  if (!build.success) throw new Error(`Fixture build failed: ${build.logs}`)
+  if (!build.success) {
+    throw new Error(
+      `Fixture build failed: ${build.logs.map((log) => log.message).join('\n')}`,
+    )
+  }
   const html =
     '<!doctype html><meta charset="utf-8"><title>webext-utils fixture</title><script src="view.js" defer></script>'
   await writeFile(join(temp, 'shared.html'), html)
   await writeFile(join(temp, 'options.html'), html)
   await writeFile(
     join(temp, 'review.html'),
-    html.replace('view.js', 'review-view.js')
+    html.replace('view.js', 'review-view.js'),
   )
   await writeFile(
     join(temp, 'integrated.html'),
-    html.replace('view.js', 'integration-view.js')
+    html.replace('view.js', 'integration-view.js'),
   )
   const page = integration ? 'integrated.html' : 'shared.html'
   const background = review
@@ -179,7 +183,7 @@ try {
                 run_at: 'document_start',
               },
             ],
-    })
+    }),
   )
   if (chrome) {
     browser = Bun.spawn(
@@ -196,7 +200,7 @@ try {
         ...(process.env.CHROME_FLAGS?.split(' ').filter(Boolean) ?? []),
         'about:blank',
       ],
-      { stdout: 'inherit', stderr: 'inherit' }
+      { stdout: 'inherit', stderr: 'inherit' },
     )
     for (let attempt = 0; attempt < 200; attempt++) {
       try {
@@ -221,8 +225,12 @@ try {
     new Promise<never>((_, reject) => {
       timer = setTimeout(
         () =>
-          reject(new Error(`Browser test timeout; missing: ${[...expected]}`)),
-        45000
+          reject(
+            new Error(
+              `Browser test timeout; missing: ${[...expected].join(', ')}`,
+            ),
+          ),
+        45000,
       )
     }),
     ...(browser
@@ -234,11 +242,11 @@ try {
       : []),
   ])
   const failed = [...results.values()].filter(
-    (value) => !(value as { passed: boolean }).passed
+    (value) => !(value as { passed: boolean }).passed,
   )
   if (failed.length) throw new Error(`${failed.length} browser cases failed`)
   console.log(
-    `${chrome ? 'Chrome' : 'Firefox'} integration: ${results.size} passed`
+    `${chrome ? 'Chrome' : 'Firefox'} integration: ${results.size} passed`,
   )
 } catch (error) {
   failure = String(error)
@@ -257,14 +265,14 @@ try {
           ...(failure ? { failure } : {}),
         },
         null,
-        2
-      ) + '\n'
+        2,
+      ) + '\n',
     )
   await firefox?.close()
   if (timer) clearTimeout(timer)
   browser?.kill('SIGINT')
   if (browser) await browser.exited
-  server.stop(true)
+  await server.stop(true)
   await rm(temp, { recursive: true, force: true })
   await rm(profile, { recursive: true, force: true })
 }

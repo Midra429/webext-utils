@@ -49,19 +49,19 @@ export type StorageChange<S> = {
   }
 }[StorageKey<S>]
 
-/** キーを指定しない `watchAll` の変更通知です。値は検証されていないため `unknown` です。 */
+/** `watchAll` の変更通知です。namespace 内のスキーマ外のキーも届くため値は `unknown` です。 */
 export interface UnknownStorageChange {
   readonly key: string
   readonly oldValue: unknown
   readonly newValue: unknown
 }
 
-/** `watch` / `watchAll` のオプションです。 */
+/** `watch` / `watchMany` / `watchAll` のオプションです。 */
 export interface StorageWatchOptions {
   /**
    * 購読の登録・再登録に失敗したときに呼ばれます。失敗した購読は停止します。
    */
-  onError?(error: WebextError): void
+  onError?: (error: WebextError) => void
 }
 
 /**
@@ -86,7 +86,7 @@ export type StorageValidators<S> = {
   [K in keyof S]?: (value: unknown) => value is S[K]
 }
 
-/** `webextStorage()` のオプションです。 */
+/** `createStorage()` のオプションです。 */
 export interface StorageOptions<S> {
   /**
    * 保存先の領域です。
@@ -171,15 +171,13 @@ export interface PageStoragePolicy<S> {
 }
 
 /**
- * 型付きのストレージクライアントです。`webextStorage()` で作成します。
+ * 型付きのストレージクライアントです。`createStorage()` で作成します。
  *
  * @typeParam S スキーマ（{@link StorageSchema}）
  */
 export interface StorageClient<S> {
   /**
-   * 値を読みます。
-   *
-   * @returns 未保存なら `undefined`
+   * 値を読みます。未保存なら `undefined` を返します。
    *
    * @example
    * ```ts
@@ -187,6 +185,16 @@ export interface StorageClient<S> {
    * ```
    */
   get<K extends StorageKey<S>>(key: K): Promise<S[K] | undefined>
+  /**
+   * 値を読みます。未保存の場合は `defaultValue` のコピーを返します。
+   * 保存済みの値が validator に違反している場合は `VALIDATION_ERROR` になります。
+   *
+   * @example
+   * ```ts
+   * const theme = await storage.get('settings.theme', 'light')
+   * ```
+   */
+  get<K extends StorageKey<S>>(key: K, defaultValue: S[K]): Promise<S[K]>
   /**
    * 複数の値を読みます。結果は指定したすべてのキーを持ちます（未保存は `undefined`）。
    *
@@ -196,13 +204,33 @@ export interface StorageClient<S> {
    * ```
    */
   getMany<const K extends readonly StorageKey<S>[]>(
-    keys: K
+    keys: K,
   ): Promise<{ [P in K[number]]: S[P] | undefined }>
+  /**
+   * 複数の値をデフォルト値付きで読みます。未保存のキーには指定したデフォルト値のコピーを返します。
+   *
+   * @example
+   * ```ts
+   * const { theme, fontSize } = await settings.getMany({
+   *   theme: 'light',
+   *   fontSize: 14,
+   * })
+   * ```
+   */
+  getMany<const D extends Partial<S>>(
+    defaults: D & Record<Exclude<keyof D, keyof S>, never>,
+  ): Promise<{
+    [P in keyof D]: P extends StorageKey<S>
+      ? undefined extends D[P]
+        ? S[P] | undefined
+        : S[P]
+      : never
+  }>
   /** 値を保存します。JSON 互換の値だけを保存できます。 */
   set<K extends StorageKey<S>>(key: K, value: S[K]): Promise<void>
   /** 複数の値をまとめて保存します。すべての値を検査してから書き込みます。 */
   setMany<const V extends Partial<S>>(
-    values: V & Record<Exclude<keyof V, keyof S>, never>
+    values: V & Record<Exclude<keyof V, keyof S>, never>,
   ): Promise<void>
   /** 値を削除します。未保存でも成功します。 */
   remove<K extends StorageKey<S>>(key: K): Promise<void>
@@ -218,10 +246,10 @@ export interface StorageClient<S> {
    * ```
    */
   namespace<P extends StoragePrefix<StorageKey<S>>>(
-    prefix: P
+    prefix: P,
   ): StorageClient<StorageNamespace<S, P>>
   /**
-   * キーの変更を監視します。`callback` は登録時点の値では呼ばれません。
+   * 1 つのキーの変更を監視します。`callback` は登録時点の値では呼ばれません。
    *
    * @example
    * ```ts
@@ -236,22 +264,30 @@ export interface StorageClient<S> {
       readonly oldValue: S[K] | undefined
       readonly newValue: S[K] | undefined
     }) => void,
-    options?: StorageWatchOptions
+    options?: StorageWatchOptions,
   ): StorageSubscription
   /**
    * 指定した複数のキーの変更を監視します。通知の `key` で値の型を絞り込めます。
+   *
+   * @example
+   * ```ts
+   * const stop = settings.watchMany(['theme', 'fontSize'], (change) => {
+   *   if (change.key === 'theme') console.log(change.newValue)
+   * })
+   * ```
    */
-  watchAll<const K extends readonly StorageKey<S>[]>(
+  watchMany<const K extends readonly StorageKey<S>[]>(
     keys: K,
     callback: (change: StorageChange<Pick<S, K[number]>>) => void,
-    options?: StorageWatchOptions
+    options?: StorageWatchOptions,
   ): StorageSubscription
   /**
-   * namespace 内のすべてのキーの変更を監視します。スキーマ外のキーも届くため値は `unknown` です。
+   * 現在の namespace 内のすべてのキーの変更を監視します。
+   * スキーマ外のキーも届くため値は `unknown` です。
    */
   watchAll(
     callback: (change: UnknownStorageChange) => void,
-    options?: StorageWatchOptions
+    options?: StorageWatchOptions,
   ): StorageSubscription
   /**
    * namespace のデータをバージョン付きで移行します。Background と拡張機能ページでだけ使えます。
@@ -268,7 +304,7 @@ export interface StorageClient<S> {
   exposeToPage(bridge: PageBridge, policy: PageStoragePolicy<S>): Unsubscribe
 }
 
-/** `webextStorage.startBackground()` のオプションです。 */
+/** `startStorageBackground()` のオプションです。 */
 export interface StorageBackgroundOptions {
   /**
    * Content Script からアクセスできる領域です。

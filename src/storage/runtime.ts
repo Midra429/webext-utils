@@ -8,120 +8,173 @@ import type {
   StorageWatchOptions,
 } from './types'
 
-import { object } from '../internal/browser'
-import { nativeError } from '../internal/errors'
-import { assertJson } from '../internal/json'
-import { Environment } from '../messaging/environment'
+import { asRecord } from '../internal/browser'
+import { toWebextError } from '../internal/errors'
+import { assertJsonValue, cloneJsonValue, deepEqual } from '../internal/json'
+import { createSubscription } from '../internal/subscription'
+import { BrowserEnvironment } from '../messaging/environment'
 import { currentHub } from '../messaging/hub'
 import { StorageEngine } from './engine'
-import { subscription } from './subscription'
-import { clone, equal, fail, key, keys, segments, within } from './utils'
+import {
+  assertStorageKey,
+  assertStorageSegments,
+  createStorageError,
+  isWithinNamespace,
+  parseStorageKeys,
+} from './keys'
 
-const uuid = /^[0-9a-f-]{36}$/
-const RPC = '__webext_utils__storage_rpc_v1'
-const SUBSCRIPTIONS = '__webext_utils__storage_subscriptions_v1'
-export type Change = { key: string; oldValue?: unknown; newValue?: unknown }
-export type Operation = 'get' | 'set' | 'remove'
-type Subscription = {
+const UUID_PATTERN = /^[0-9a-f-]{36}$/
+const STORAGE_RPC_NAME = '__webext_utils__storage_rpc_v1'
+const SUBSCRIPTIONS_KEY = '__webext_utils__storage_subscriptions_v1'
+
+export interface RawStorageChange {
+  key: string
+  oldValue?: unknown
+  newValue?: unknown
+}
+
+export type StorageOperation = 'get' | 'set' | 'remove'
+
+interface SavedSubscription {
   area: StorageArea
   prefix: string
   keys?: string[]
   receiver: string
   target: MessageTarget
 }
-function area(value: unknown): asserts value is StorageArea {
-  if (!['local', 'sync', 'session'].includes(String(value)))
-    throw fail('INVALID_ARGUMENT', 'ストレージ領域が不正です')
+
+export function assertStorageArea(
+  value: unknown,
+): asserts value is StorageArea {
+  if (value !== 'local' && value !== 'sync' && value !== 'session') {
+    throw createStorageError('INVALID_ARGUMENT', 'ストレージ領域が不正です')
+  }
 }
-export function parseRequest(value: unknown): {
+
+export function parseStorageRequest(value: unknown): {
   area: StorageArea
-  operation: Operation
+  operation: StorageOperation
   keys: string[]
   values: Record<string, unknown>
 } {
-  const v = object(value)
+  const record = asRecord(value)
   if (
-    !v ||
-    Object.keys(v).some(
-      (k) => !['area', 'operation', 'keys', 'values'].includes(k)
+    !record ||
+    Object.keys(record).some(
+      (key) => !['area', 'operation', 'keys', 'values'].includes(key),
     )
-  )
-    throw fail('INVALID_ARGUMENT', 'ストレージの要求が不正です')
-  area(v.area)
-  if (!['get', 'set', 'remove'].includes(String(v.operation)))
-    throw fail('ACCESS_DENIED', 'このストレージ操作は許可されていません')
-  const names = keys(v.keys)
-  const values = v.values === undefined ? {} : object(v.values)
-  if (!values || (v.operation !== 'set' && Object.keys(values).length))
-    throw fail('INVALID_ARGUMENT', 'ストレージの値が不正です')
+  ) {
+    throw createStorageError('INVALID_ARGUMENT', 'ストレージの要求が不正です')
+  }
+  assertStorageArea(record.area)
   if (
-    v.operation === 'set' &&
+    record.operation !== 'get' &&
+    record.operation !== 'set' &&
+    record.operation !== 'remove'
+  ) {
+    throw createStorageError(
+      'ACCESS_DENIED',
+      'このストレージ操作は許可されていません',
+    )
+  }
+
+  const names = parseStorageKeys(record.keys)
+  const values = record.values === undefined ? {} : asRecord(record.values)
+  if (
+    !values ||
+    (record.operation !== 'set' && Object.keys(values).length > 0)
+  ) {
+    throw createStorageError('INVALID_ARGUMENT', 'ストレージの値が不正です')
+  }
+  if (
+    record.operation === 'set' &&
     (Object.keys(values).length !== names.length ||
-      names.some((k) => !Object.hasOwn(values, k)))
-  )
-    throw fail('INVALID_ARGUMENT', 'ストレージのキーと値が対応していません')
-  assertJson(values, 'storage')
+      names.some((name) => !Object.hasOwn(values, name)))
+  ) {
+    throw createStorageError(
+      'INVALID_ARGUMENT',
+      'ストレージのキーと値が対応していません',
+    )
+  }
+
+  assertJsonValue(values, 'storage')
   return {
-    area: v.area,
-    operation: v.operation as Operation,
+    area: record.area,
+    operation: record.operation,
     keys: names,
-    values: clone(values),
+    values: cloneJsonValue(values),
   }
 }
+
 export class StorageRuntime {
   readonly engine: StorageEngine
   private nativeObservers = new Set<
-    (changes: Change[], area: StorageArea) => void
+    (changes: RawStorageChange[], area: StorageArea) => void
   >()
-  private removeNative: Unsubscribe | undefined
+  private removeNativeListener: Unsubscribe | undefined
   private started = false
   private backgroundEpoch = 0
+
   constructor(
-    readonly env = new Environment(),
-    private hub: () => MessageHub = currentHub,
-    locks?: () => LockManager | undefined
+    readonly env = new BrowserEnvironment(),
+    private getHub: () => MessageHub = currentHub,
+    locks?: () => LockManager | undefined,
   ) {
     this.engine = new StorageEngine(env, locks)
   }
+
   mode(): 'direct' | 'rpc' {
     const context = this.env.context.get()
-    if (context.kind === 'unknown')
-      throw fail('CONTEXT_UNAVAILABLE', 'storage の実行場所を特定できません')
+    if (context.kind === 'unknown') {
+      throw createStorageError(
+        'CONTEXT_UNAVAILABLE',
+        'storage の実行場所を特定できません',
+      )
+    }
     if (context.kind === 'content-script') {
-      if (context.world === 'MAIN')
-        throw fail(
+      if (context.world === 'MAIN') {
+        throw createStorageError(
           'ACCESS_DENIED',
-          'MAIN world の storage にはブリッジが必要です'
+          'MAIN world の storage にはブリッジが必要です',
         )
+      }
       return 'rpc'
     }
     return 'direct'
   }
-  private async send(value: unknown): Promise<unknown> {
-    return await this.hub().send(
-      RPC,
-      value,
-      { target: { context: 'background' } },
-      'send',
-      new Set(),
-      false,
-      true
-    )
+
+  private async sendRpc(payload: unknown): Promise<unknown> {
+    return await this.getHub().send({
+      name: STORAGE_RPC_NAME,
+      data: payload,
+      target: { context: 'background' },
+      mode: 'send',
+      internal: true,
+    })
   }
+
   async execute(
-    a: StorageArea,
-    operation: Operation,
+    area: StorageArea,
+    operation: StorageOperation,
     names: string[],
-    values: Record<string, unknown> = {}
+    values: Record<string, unknown> = {},
   ): Promise<Record<string, unknown> | undefined> {
-    const request = parseRequest({ area: a, operation, keys: names, values })
-    if (this.mode() === 'rpc')
-      return (await this.send(request)) as Record<string, unknown> | undefined
-    return await this.direct(request)
+    const request = parseStorageRequest({
+      area,
+      operation,
+      keys: names,
+      values,
+    })
+    if (this.mode() === 'rpc') {
+      return (await this.sendRpc(request)) as
+        Record<string, unknown> | undefined
+    }
+    return await this.executeDirect(request)
   }
-  private async direct(
-    request: ReturnType<typeof parseRequest>,
-    external = false
+
+  private async executeDirect(
+    request: ReturnType<typeof parseStorageRequest>,
+    allowReentry = false,
   ): Promise<Record<string, unknown> | undefined> {
     return await this.engine.locked(
       request.area,
@@ -131,94 +184,113 @@ export class StorageRuntime {
           const saved = await this.engine.read(area, keys)
           return Object.fromEntries(
             keys
-              .filter((k) => saved[k] !== undefined)
-              .map((k) => [k, clone(saved[k])])
+              .filter((name) => saved[name] !== undefined)
+              .map((name) => [name, cloneJsonValue(saved[name])]),
           )
         }
-        if (keys.length)
+        if (keys.length > 0) {
           await this.engine.call(
             area,
             operation === 'set' ? 'set' : 'remove',
-            operation === 'set' ? values : keys
+            operation === 'set' ? values : keys,
           )
+        }
       },
-      external
+      allowReentry,
     )
   }
+
   observe(
-    callback: (changes: Change[], area: StorageArea) => void
+    callback: (changes: RawStorageChange[], area: StorageArea) => void,
   ): Unsubscribe {
     this.nativeObservers.add(callback)
     try {
-      this.removeNative ??= this.env.listen(
+      this.removeNativeListener ??= this.env.listen(
         ['storage', 'onChanged'],
-        (raw, a) => {
-          if (!['local', 'sync', 'session'].includes(String(a))) return
-          const changes: Change[] = []
-          for (const [name, value] of Object.entries(object(raw) ?? {})) {
+        (rawChanges, area) => {
+          if (area !== 'local' && area !== 'sync' && area !== 'session') return
+          const changes: RawStorageChange[] = []
+          for (const [name, entry] of Object.entries(
+            asRecord(rawChanges) ?? {},
+          )) {
             try {
-              key(name)
-              const v = object(value)
-              if (!v || equal(v.oldValue, v.newValue)) continue
-              assertJson(v.oldValue, 'storage.watch', true)
-              assertJson(v.newValue, 'storage.watch', true)
+              assertStorageKey(name)
+              const record = asRecord(entry)
+              if (!record || deepEqual(record.oldValue, record.newValue)) {
+                continue
+              }
+              assertJsonValue(record.oldValue, 'storage.watch', true)
+              assertJsonValue(record.newValue, 'storage.watch', true)
               changes.push({
                 key: name,
-                ...(v.oldValue === undefined
+                ...(record.oldValue === undefined
                   ? {}
-                  : { oldValue: clone(v.oldValue) }),
-                ...(v.newValue === undefined
+                  : { oldValue: cloneJsonValue(record.oldValue) }),
+                ...(record.newValue === undefined
                   ? {}
-                  : { newValue: clone(v.newValue) }),
+                  : { newValue: cloneJsonValue(record.newValue) }),
               })
             } catch {
               /* Metadata and non-JSON native values are not public events. */
             }
           }
-          if (!changes.length) return
-          for (const cb of this.nativeObservers) {
+          if (changes.length === 0) return
+          for (const observer of this.nativeObservers) {
             try {
-              cb(changes, a as StorageArea)
+              observer(changes, area)
             } catch {
               /* Observers are independent. */
             }
           }
-        }
+        },
       )
     } catch (error) {
       this.nativeObservers.delete(callback)
       throw error
     }
+
     return () => {
       this.nativeObservers.delete(callback)
-      if (!this.nativeObservers.size) {
-        this.removeNative?.()
-        this.removeNative = undefined
+      if (this.nativeObservers.size === 0) {
+        this.removeNativeListener?.()
+        this.removeNativeListener = undefined
       }
     }
   }
+
   watch(
-    a: StorageArea,
+    area: StorageArea,
     prefix: string,
-    selected: string[] | undefined,
-    callback: (changes: Change[]) => void,
-    options?: StorageWatchOptions
+    selectedKeys: string[] | undefined,
+    callback: (changes: RawStorageChange[]) => void,
+    options?: StorageWatchOptions,
   ): StorageSubscription {
-    const matches = (c: Change) =>
-      within(c.key, prefix) && (!selected || selected.includes(c.key))
-    if (this.mode() === 'direct')
-      return subscription(
+    const matches = (change: RawStorageChange) =>
+      isWithinNamespace(change.key, prefix) &&
+      (!selectedKeys || selectedKeys.includes(change.key))
+
+    const subscriptionOptions = {
+      operation: 'storage.watch',
+      cancelMessage: '準備が完了する前にストレージの購読が解除されました',
+      ...(options?.onError ? { onError: options.onError } : {}),
+    }
+
+    if (this.mode() === 'direct') {
+      return createSubscription(
         this.observe((changes, changedArea) => {
-          if (changedArea === a) callback(changes.filter(matches))
+          if (changedArea === area) callback(changes.filter(matches))
         }),
         Promise.resolve(),
-        options
+        subscriptionOptions,
       )
-    const id = crypto.randomUUID(),
-      receiver = `__webext_utils__storage_watch_${id}`,
-      owner = {}
+    }
+
+    const id = crypto.randomUUID()
+    const receiver = `__webext_utils__storage_watch_${id}`
+    const owner = {}
     let active = true
-    const stop = this.hub().on(
+
+    const stopReceiver = this.getHub().on(
       owner,
       receiver,
       (value, sender) => {
@@ -226,51 +298,67 @@ export class StorageRuntime {
           sender.context !== 'background' ||
           sender.trust !== 'extension' ||
           !Array.isArray(value)
-        )
-          throw fail('ACCESS_DENIED', 'ストレージイベントの送信元が不正です')
-        const valid: Change[] = []
-        for (const c of value) {
-          const v = object(c)
-          if (!v) throw fail('VALIDATION_ERROR', 'ストレージイベントが不正です')
-          key(v.key)
-          if (!matches(v as Change))
-            throw fail('ACCESS_DENIED', '購読範囲外のストレージイベントです')
-          valid.push(v as Change)
+        ) {
+          throw createStorageError(
+            'ACCESS_DENIED',
+            'ストレージイベントの送信元が不正です',
+          )
         }
-        if (active) callback(valid)
+        const validated: RawStorageChange[] = []
+        for (const item of value) {
+          const record = asRecord(item)
+          if (!record) {
+            throw createStorageError(
+              'VALIDATION_ERROR',
+              'ストレージイベントが不正です',
+            )
+          }
+          assertStorageKey(record.key)
+          if (!matches(record as unknown as RawStorageChange)) {
+            throw createStorageError(
+              'ACCESS_DENIED',
+              '購読範囲外のストレージイベントです',
+            )
+          }
+          validated.push(record as unknown as RawStorageChange)
+        }
+        if (active) callback(validated)
       },
-      true
+      true,
     )
+
     let registered = false
-    const stopErrors = this.hub().observeRegistrationErrors((cause) => {
+    const stopErrors = this.getHub().observeRegistrationErrors((cause) => {
       if (!registered || !active) return
       handle()
       try {
-        options?.onError?.(nativeError('storage.watch', cause))
+        options?.onError?.(toWebextError('storage.watch', cause))
       } catch {
         /* Independent error observer. */
       }
     })
+
     const registration = (async () => {
-      const instanceId = await this.hub().internalInstance()
+      const instanceId = await this.getHub().internalInstance()
       if (!active) return
-      await this.send({
+      await this.sendRpc({
         operation: 'subscribe',
-        area: a,
+        area,
         prefix,
-        ...(selected ? { keys: selected } : {}),
+        ...(selectedKeys ? { keys: selectedKeys } : {}),
         id,
         receiver,
         instanceId,
       })
       registered = true
     })()
-    const handle = subscription(
+
+    const handle = createSubscription(
       () => {
         if (!active) return
         active = false
         stopErrors()
-        stop()
+        stopReceiver()
         void (async () => {
           try {
             await registration
@@ -278,93 +366,106 @@ export class StorageRuntime {
             /* Still remove any accepted request. */
           }
           try {
-            await this.send({ operation: 'unsubscribe', id })
+            await this.sendRpc({ operation: 'unsubscribe', id })
           } catch {
             /* Context teardown. */
           }
         })()
       },
       registration,
-      options
+      subscriptionOptions,
     )
     return handle
   }
-  private async subscriptions(
-    update?: (saved: Record<string, Subscription>) => void
-  ): Promise<Record<string, Subscription>> {
+
+  private async accessSubscriptions(
+    update?: (saved: Record<string, SavedSubscription>) => void,
+  ): Promise<Record<string, SavedSubscription>> {
     const locks = this.engine.locks()
-    const work = async () => {
+    // This metadata has its own lock; never recursively acquire the data lock.
+    if (!locks) {
+      throw createStorageError(
+        'UNSUPPORTED_OPERATION',
+        'ストレージの購読には Web Locks が必要です',
+      )
+    }
+    return await locks.request(SUBSCRIPTIONS_KEY, async () => {
       const saved =
-        (object(
-          (await this.engine.read('session', [SUBSCRIPTIONS]))[SUBSCRIPTIONS]
-        ) as Record<string, Subscription> | undefined) ?? {}
+        (asRecord(
+          (await this.engine.read('session', [SUBSCRIPTIONS_KEY]))[
+            SUBSCRIPTIONS_KEY
+          ],
+        ) as Record<string, SavedSubscription> | undefined) ?? {}
       if (update) {
         update(saved)
-        await this.engine.call('session', 'set', { [SUBSCRIPTIONS]: saved })
+        await this.engine.call('session', 'set', { [SUBSCRIPTIONS_KEY]: saved })
       }
       return saved
-    }
-    // This metadata has its own lock; never recursively acquire the data lock.
-    if (!locks)
-      throw fail(
-        'UNSUPPORTED_OPERATION',
-        'ストレージの購読には Web Locks が必要です'
-      )
-    return await locks.request(SUBSCRIPTIONS, work)
+    })
   }
-  private async prune(tabId?: number, removed = false): Promise<void> {
+
+  private async pruneSubscriptions(
+    tabId?: number,
+    tabRemoved = false,
+  ): Promise<void> {
     const epoch = this.backgroundEpoch
-    const snapshot = await this.subscriptions()
+    const snapshot = await this.accessSubscriptions()
     if (!this.started || epoch !== this.backgroundEpoch) return
-    const gone: [string, Subscription][] = []
+
+    const expired: [string, SavedSubscription][] = []
     await Promise.all(
       Object.entries(snapshot).map(async ([id, sub]) => {
         if (tabId !== undefined && sub.target.tabId !== tabId) return
-        if (removed) {
-          gone.push([id, sub])
+        if (tabRemoved) {
+          expired.push([id, sub])
           return
         }
         try {
           // An empty notification tests this exact receiver without exposing data
           // or invoking a user's observer. Router reconnect verifies saved docs.
-          await this.hub().send(
-            sub.receiver,
-            [],
-            { target: sub.target, timeoutMs: 2000 },
-            'notify',
-            new Set(),
-            false,
-            true
-          )
+          await this.getHub().send({
+            name: sub.receiver,
+            data: [],
+            target: sub.target,
+            timeoutMs: 2_000,
+            mode: 'notify',
+            internal: true,
+          })
         } catch (error) {
-          if (object(error)?.code === 'NO_RECEIVER') gone.push([id, sub])
+          if (asRecord(error)?.code === 'NO_RECEIVER') expired.push([id, sub])
         }
-      })
+      }),
     )
-    if (!gone.length) return
-    await this.subscriptions((saved) => {
+
+    if (expired.length === 0) return
+    await this.accessSubscriptions((saved) => {
       if (!this.started || epoch !== this.backgroundEpoch) return
-      for (const [id, old] of gone) {
+      for (const [id, oldSub] of expired) {
         const current = saved[id]
         if (
-          current?.receiver === old.receiver &&
-          equal(current.target, old.target)
-        )
+          current?.receiver === oldSub.receiver &&
+          deepEqual(current.target, oldSub.target)
+        ) {
           delete saved[id]
+        }
       }
     })
   }
+
   startBackground(options: StorageBackgroundOptions = {}): Unsubscribe {
-    if (this.env.context.get().kind !== 'background')
-      throw fail(
+    if (this.env.context.get().kind !== 'background') {
+      throw createStorageError(
         'CONTEXT_UNAVAILABLE',
-        'storage の Background 登録は Background で行ってください'
+        'storage の Background 登録は Background で行ってください',
       )
-    if (this.started)
-      throw fail(
+    }
+    if (this.started) {
+      throw createStorageError(
         'INVALID_ARGUMENT',
-        'storage の Background はすでに登録されています'
+        'storage の Background はすでに登録されています',
       )
+    }
+
     const access = {
       local: true,
       sync: true,
@@ -373,169 +474,229 @@ export class StorageRuntime {
     }
     if (
       Object.entries(access).some(
-        ([k, v]) =>
-          !['local', 'sync', 'session'].includes(k) || typeof v !== 'boolean'
+        ([areaKey, allowed]) =>
+          !['local', 'sync', 'session'].includes(areaKey) ||
+          typeof allowed !== 'boolean',
       )
-    )
-      throw fail('INVALID_ARGUMENT', 'contentScriptAccess が不正です')
-    const own = (sender: MessageSender) => {
-      if (sender.trust !== 'extension' || sender.context !== 'content-script')
-        throw fail(
-          'ACCESS_DENIED',
-          'storage の RPC はこの拡張機能の Content Script からのみ使えます'
-        )
+    ) {
+      throw createStorageError(
+        'INVALID_ARGUMENT',
+        'contentScriptAccess が不正です',
+      )
     }
-    const targetFor = (
+
+    const assertContentScriptSender = (sender: MessageSender) => {
+      if (sender.trust !== 'extension' || sender.context !== 'content-script') {
+        throw createStorageError(
+          'ACCESS_DENIED',
+          'storage の RPC はこの拡張機能の Content Script からのみ使えます',
+        )
+      }
+    }
+
+    const buildReceiverTarget = (
       sender: MessageSender,
-      instanceId: string
-    ): MessageTarget => ({
-      context: 'content-script',
-      world: 'ISOLATED',
-      tabId: sender.tabId!,
-      frameId: sender.frameId ?? 0,
-      ...(sender.documentId ? { documentId: sender.documentId } : {}),
-      instanceId,
-    })
+      instanceId: string,
+    ): MessageTarget => {
+      if (sender.tabId === undefined) {
+        throw createStorageError(
+          'ACCESS_DENIED',
+          'storage の RPC はこの拡張機能の Content Script からのみ使えます',
+        )
+      }
+      return {
+        context: 'content-script',
+        world: 'ISOLATED',
+        tabId: sender.tabId,
+        frameId: sender.frameId ?? 0,
+        ...(sender.documentId ? { documentId: sender.documentId } : {}),
+        instanceId,
+      }
+    }
+
+    // Ensure the messaging router is active so callers don't hit ordering traps.
+    const releaseRouter = this.getHub().ensureBackgroundRouter()
     const owner = {}
-    const stopRPC = this.hub().on(
-      owner,
-      RPC,
-      async (value, sender) => {
-        own(sender)
-        const v = object(value)
-        if (v?.operation === 'unsubscribe') {
-          if (typeof v.id !== 'string')
-            throw fail('INVALID_ARGUMENT', '購読 ID が不正です')
-          await this.subscriptions((saved) => {
-            const s = saved[v.id as string]
-            if (
-              s &&
-              s.target.context === 'content-script' &&
-              s.target.tabId === sender.tabId &&
-              s.target.documentId === sender.documentId &&
-              s.target.frameId === (sender.frameId ?? 0)
-            )
-              delete saved[v.id as string]
-          })
-          return
-        }
-        area(v?.area)
-        if (!access[v.area as StorageArea])
-          throw fail(
-            'ACCESS_DENIED',
-            'このストレージ領域への Content Script からのアクセスは無効です'
-          )
-        if (v.operation === 'subscribe') {
-          if (
-            Object.keys(v).some(
-              (k) =>
-                ![
-                  'operation',
-                  'area',
-                  'prefix',
-                  'keys',
-                  'id',
-                  'receiver',
-                  'instanceId',
-                ].includes(k)
-            ) ||
-            typeof v.id !== 'string' ||
-            !uuid.test(v.id) ||
-            v.receiver !== `__webext_utils__storage_watch_${v.id}` ||
-            typeof v.instanceId !== 'string' ||
-            typeof v.prefix !== 'string'
-          )
-            throw fail('INVALID_ARGUMENT', 'ストレージの購読内容が不正です')
-          if (v.prefix) segments(v.prefix)
-          const selected = v.keys === undefined ? undefined : keys(v.keys)
-          if (selected?.some((k) => !within(k, v.prefix as string)))
-            throw fail(
-              'INVALID_ARGUMENT',
-              '購読するキーが namespace の外にあります'
-            )
-          if (Object.keys(await this.subscriptions()).length >= 1024)
-            await this.prune()
-          await this.subscriptions((saved) => {
-            if (
-              Object.keys(saved).length >= 1024 &&
-              !Object.hasOwn(saved, v.id as string)
-            )
-              throw fail('QUOTA_EXCEEDED', 'ストレージの購読が多すぎます')
-            saved[v.id as string] = {
-              area: v.area as StorageArea,
-              prefix: v.prefix as string,
-              ...(selected ? { keys: selected } : {}),
-              receiver: v.receiver as string,
-              target: targetFor(sender, v.instanceId as string),
-            }
-          })
-          return
-        }
-        return await this.direct(parseRequest(v), true)
-      },
-      true
-    )
-    let stopWatch: Unsubscribe
-    const stops: Unsubscribe[] = []
+    let stopRpc: Unsubscribe | undefined
+    let stopWatch: Unsubscribe | undefined
+    const cleanups: Unsubscribe[] = []
+
     try {
-      stopWatch = this.observe((changes, a) => {
-        void (async () => {
-          // Receivers are independent: an unresponsive tab must not delay others.
-          const entries = Object.entries(await this.subscriptions())
-          await Promise.all(
-            entries.map(async ([id, sub]) => {
-              if (sub.area !== a || !access[a]) return
-              const filtered = changes.filter(
-                (c) =>
-                  within(c.key, sub.prefix) &&
-                  (!sub.keys || sub.keys.includes(c.key))
-              )
-              if (!filtered.length) return
-              try {
-                await this.hub().send(
-                  sub.receiver,
-                  filtered,
-                  { target: sub.target },
-                  'notify',
-                  new Set(),
-                  false,
-                  true
-                )
-              } catch (error) {
-                if (object(error)?.code === 'NO_RECEIVER')
-                  await this.subscriptions((saved) => {
-                    delete saved[id]
-                  })
+      stopRpc = this.getHub().on(
+        owner,
+        STORAGE_RPC_NAME,
+        async (value, sender) => {
+          assertContentScriptSender(sender)
+          const record = asRecord(value)
+          if (record?.operation === 'unsubscribe') {
+            if (typeof record.id !== 'string') {
+              throw createStorageError('INVALID_ARGUMENT', '購読 ID が不正です')
+            }
+            await this.accessSubscriptions((saved) => {
+              const entry = saved[record.id as string]
+              if (
+                entry &&
+                entry.target.context === 'content-script' &&
+                entry.target.tabId === sender.tabId &&
+                entry.target.documentId === sender.documentId &&
+                entry.target.frameId === (sender.frameId ?? 0)
+              ) {
+                delete saved[record.id as string]
               }
             })
+            return
+          }
+
+          assertStorageArea(record?.area)
+          if (!access[record.area]) {
+            throw createStorageError(
+              'ACCESS_DENIED',
+              'このストレージ領域への Content Script からのアクセスは無効です',
+            )
+          }
+
+          if (record.operation === 'subscribe') {
+            if (
+              Object.keys(record).some(
+                (field) =>
+                  ![
+                    'operation',
+                    'area',
+                    'prefix',
+                    'keys',
+                    'id',
+                    'receiver',
+                    'instanceId',
+                  ].includes(field),
+              ) ||
+              typeof record.id !== 'string' ||
+              !UUID_PATTERN.test(record.id) ||
+              record.receiver !==
+                `__webext_utils__storage_watch_${record.id}` ||
+              typeof record.instanceId !== 'string' ||
+              typeof record.prefix !== 'string'
+            ) {
+              throw createStorageError(
+                'INVALID_ARGUMENT',
+                'ストレージの購読内容が不正です',
+              )
+            }
+
+            if (record.prefix) assertStorageSegments(record.prefix)
+            const selected =
+              record.keys === undefined
+                ? undefined
+                : parseStorageKeys(record.keys)
+            if (
+              selected?.some(
+                (name) => !isWithinNamespace(name, record.prefix as string),
+              )
+            ) {
+              throw createStorageError(
+                'INVALID_ARGUMENT',
+                '購読するキーが namespace の外にあります',
+              )
+            }
+
+            if (Object.keys(await this.accessSubscriptions()).length >= 1024) {
+              await this.pruneSubscriptions()
+            }
+            await this.accessSubscriptions((saved) => {
+              if (
+                Object.keys(saved).length >= 1024 &&
+                !Object.hasOwn(saved, record.id as string)
+              ) {
+                throw createStorageError(
+                  'QUOTA_EXCEEDED',
+                  'ストレージの購読が多すぎます',
+                )
+              }
+              saved[record.id as string] = {
+                area: record.area as StorageArea,
+                prefix: record.prefix as string,
+                ...(selected ? { keys: selected } : {}),
+                receiver: record.receiver as string,
+                target: buildReceiverTarget(
+                  sender,
+                  record.instanceId as string,
+                ),
+              }
+            })
+            return
+          }
+
+          return await this.executeDirect(parseStorageRequest(record), true)
+        },
+        true,
+      )
+
+      stopWatch = this.observe((changes, changedArea) => {
+        void (async () => {
+          // Receivers are independent: an unresponsive tab must not delay others.
+          const entries = Object.entries(await this.accessSubscriptions())
+          await Promise.all(
+            entries.map(async ([id, sub]) => {
+              if (sub.area !== changedArea || !access[changedArea]) return
+              const matched = changes.filter(
+                (change) =>
+                  isWithinNamespace(change.key, sub.prefix) &&
+                  (!sub.keys || sub.keys.includes(change.key)),
+              )
+              if (matched.length === 0) return
+              try {
+                await this.getHub().send({
+                  name: sub.receiver,
+                  data: matched,
+                  target: sub.target,
+                  mode: 'notify',
+                  internal: true,
+                })
+              } catch (error) {
+                if (asRecord(error)?.code === 'NO_RECEIVER') {
+                  await this.accessSubscriptions((saved) => {
+                    delete saved[id]
+                  })
+                }
+              }
+            }),
           )
         })().catch(() => {})
       })
-      const prune = (tabId: unknown, removed: boolean) => {
+
+      const schedulePrune = (tabId: unknown, removed: boolean) => {
         if (typeof tabId !== 'number') return
-        void this.prune(tabId, removed).catch(() => {
+        void this.pruneSubscriptions(tabId, removed).catch(() => {
           /* Preserve records on native failure; retry at navigation/capacity. */
         })
       }
-      stops.push(
-        this.hub().observeDisconnects((sender) => {
-          if (sender.context === 'content-script') prune(sender.tabId, false)
-        })
+
+      cleanups.push(
+        this.getHub().observeDisconnects((sender) => {
+          if (sender.context === 'content-script') {
+            schedulePrune(sender.tabId, false)
+          }
+        }),
       )
-      stops.push(
-        this.env.listen(['tabs', 'onRemoved'], (tabId) => prune(tabId, true))
+      cleanups.push(
+        this.env.listen(['tabs', 'onRemoved'], (tabId) =>
+          schedulePrune(tabId, true),
+        ),
       )
-      stops.push(
+      cleanups.push(
         this.env.listen(['tabs', 'onUpdated'], (tabId, change) => {
-          if (object(change)?.status === 'complete') prune(tabId, false)
-        })
+          if (asRecord(change)?.status === 'complete') {
+            schedulePrune(tabId, false)
+          }
+        }),
       )
     } catch (error) {
-      for (const stop of stops) stop()
-      stopWatch!?.()
-      stopRPC()
+      for (const stop of cleanups) stop()
+      stopWatch?.()
+      stopRpc?.()
+      releaseRouter()
       throw error
     }
+
     this.started = true
     let active = true
     return () => {
@@ -543,9 +704,10 @@ export class StorageRuntime {
       active = false
       this.started = false
       this.backgroundEpoch++
-      stopRPC()
-      stopWatch()
-      for (const stop of stops) stop()
+      stopRpc?.()
+      stopWatch?.()
+      for (const stop of cleanups) stop()
+      releaseRouter()
     }
   }
 }

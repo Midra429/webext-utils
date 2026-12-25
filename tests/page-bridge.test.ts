@@ -7,9 +7,9 @@ import { MessageHub } from '../src/messaging/hub'
 import { IsolatedBridge } from '../src/messaging/page/bridge'
 import { PageClient } from '../src/messaging/page/client'
 import {
+  getPageEventName as eventName,
   PAGE_PROTOCOL,
   PageEnvironment,
-  eventName,
 } from '../src/messaging/page/wire'
 import { NativeBus } from './helpers/messaging-native'
 
@@ -26,14 +26,17 @@ class Surface extends PageEnvironment {
     return this.url
   }
   override emit(type: string, detail: string) {
-    this.packets.push({ type, value: JSON.parse(detail) })
+    this.packets.push({
+      type,
+      value: JSON.parse(detail) as Record<string, unknown>,
+    })
     this.document.dispatchEvent(new CustomEvent(type, { detail }))
   }
   raw(value: unknown, raw?: unknown) {
     this.document.dispatchEvent(
       new CustomEvent(eventName('public', true), {
         detail: raw ?? JSON.stringify(value),
-      })
+      }),
     )
   }
   lifecycle(type: string, persisted: boolean) {
@@ -43,12 +46,12 @@ class Surface extends PageEnvironment {
   }
 }
 type Messages = {
-  echo: { data: number; response: number }
-  text: { data: string; response: string }
-  any: { data: unknown; response: unknown }
-  title: { data: void; response: string }
-  nothing: { data: void; response: void }
-  denied: { data: void; response: void }
+  echo: (data: number) => number
+  text: (data: string) => string
+  any: (data: unknown) => unknown
+  title: () => string
+  nothing: () => void
+  denied: () => void
 }
 const number = (v: unknown): v is number => typeof v === 'number'
 const string = (v: unknown): v is string => typeof v === 'string'
@@ -100,7 +103,7 @@ function setup(options = policy()) {
   const owners: object[] = []
   function on(
     key: string,
-    handler: (data: unknown, sender: MessageSender) => unknown
+    handler: (data: unknown, sender: MessageSender) => unknown,
   ) {
     const owner = {}
     owners.push(owner)
@@ -124,7 +127,7 @@ const mainTarget = {
 function packet(
   id: string,
   session: string,
-  extra: Record<string, unknown> = {}
+  extra: Record<string, unknown> = {},
 ) {
   return {
     protocol: PAGE_PROTOCOL,
@@ -164,44 +167,26 @@ describe('MAIN bridge', () => {
       })
       await s.main.notify('nothing')
       expect(
-        await s.bg.send(
-          'title',
-          undefined,
-          { target: mainTarget },
-          'send',
-          new Set()
-        )
+        await s.bg.send({ name: 'title', target: mainTarget, mode: 'send' }),
       ).toBe('page title')
       const view = new MessageHub(
-        s.bus.realm('popup', { documentId: 'view' }).env
+        s.bus.realm('popup', { documentId: 'view' }).env,
       )
       expect(
-        await view.send(
-          'title',
-          undefined,
-          { target: mainTarget },
-          'send',
-          new Set()
-        )
+        await view.send({ name: 'title', target: mainTarget, mode: 'send' }),
       ).toBe('page title')
       expect(
-        await s.realm.send(
-          'title',
-          undefined,
-          { target: mainTarget },
-          'send',
-          new Set()
-        )
+        await s.realm.send({ name: 'title', target: mainTarget, mode: 'send' }),
       ).toBe('page title')
       expect(
         Object.values(s.bus.records).some(
-          (v) => (v as { world?: string }).world === 'MAIN'
-        )
+          (v) => (v as { world?: string }).world === 'MAIN',
+        ),
       ).toBe(true)
       off()
       await tick()
       await expect(
-        s.bg.send('title', undefined, { target: mainTarget }, 'send', new Set())
+        s.bg.send({ name: 'title', target: mainTarget, mode: 'send' }),
       ).rejects.toMatchObject({ code: 'NO_RECEIVER' })
     } finally {
       await s.cleanup()
@@ -219,7 +204,7 @@ describe('MAIN bridge', () => {
     })
     try {
       const values = await Promise.all(
-        Array.from({ length: 100 }, (_, i) => s.main.send('echo', i))
+        Array.from({ length: 100 }, (_, i) => s.main.send('echo', i)),
       )
       expect(values).toEqual(Array.from({ length: 100 }, (_, i) => i))
     } finally {
@@ -240,31 +225,27 @@ describe('MAIN bridge', () => {
         code: 'ACCESS_DENIED',
       })
       await expect(
-        s.main.send('echo', 1, { target: { context: 'popup' } })
+        s.main.to({ context: 'popup' }).send('echo', 1),
       ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
       await expect(
-        s.main.notifyAll('nothing', undefined, {
-          target: { context: 'background' },
-        })
+        s.main.to({ context: 'background' }).notifyAll('nothing'),
       ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
       const session = String(
-        s.page.packets.find((p) => p.value.type === 'hello')!.value.session
+        s.page.packets.find((p) => p.value.type === 'hello')?.value.session,
       )
       s.page.raw(
-        packet('forged', session, { sender: { id: 'fake', tabId: 100 } })
+        packet('forged', session, { sender: { id: 'fake', tabId: 100 } }),
       )
       s.page.raw(packet('internal', session, { name: '__webext_utils_secret' }))
       s.page.raw(
         packet('field', session, {
           origin: 'https://example.com',
           execute: 'tabs',
-        })
+        }),
       )
       await tick()
       expect(calls).toBe(0)
-      expect(
-        await s.main.send('echo', 2, { target: { context: 'background' } })
-      ).toBe(2)
+      expect(await s.main.to({ context: 'background' }).send('echo', 2)).toBe(2)
     } finally {
       await s.cleanup()
     }
@@ -278,13 +259,18 @@ describe('MAIN bridge', () => {
       await expect(s.main.send('echo', 2)).rejects.toMatchObject({
         code: 'VALIDATION_ERROR',
       })
-      await expect(s.main.send('nothing', 123 as never)).rejects.toMatchObject({
+      await expect(
+        (s.main.send as (name: string, data?: unknown) => Promise<unknown>)(
+          'nothing',
+          123,
+        ),
+      ).rejects.toMatchObject({
         code: 'VALIDATION_ERROR',
       })
       s.main.on('title', () => 123 as never)
       await s.main.ready()
       await expect(
-        s.bg.send('title', undefined, { target: mainTarget }, 'send', new Set())
+        s.bg.send({ name: 'title', target: mainTarget, mode: 'send' }),
       ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
     } finally {
       await s.cleanup()
@@ -294,9 +280,9 @@ describe('MAIN bridge', () => {
       throw Error('secret-token')
     })
     try {
-      await expect(
-        errors.main.send('echo', 2, { ignoreMissing: true })
-      ).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+      await expect(errors.main.trySend('echo', 2)).rejects.toMatchObject({
+        code: 'HANDLER_ERROR',
+      })
       expect(JSON.stringify(errors.page.packets)).not.toContain('secret-token')
     } finally {
       await errors.cleanup()
@@ -321,8 +307,8 @@ describe('MAIN bridge', () => {
         new IsolatedBridge(
           new MessageHub(bus.realm('popup').env),
           policy(),
-          new Surface()
-        )
+          new Surface(),
+        ),
     ).toThrow()
     const s = setup()
     let calls = 0
@@ -352,14 +338,14 @@ describe('MAIN bridge', () => {
       })
     try {
       await s.main.ready()
-      const session = String(s.page.packets[0]!.value.session)
+      const session = String(s.page.packets[0]?.value.session)
       for (const detail of [{}, '{', 'x'.repeat(65537)]) s.page.raw({}, detail)
       s.page.raw({}, '{"__proto__":{"polluted":true}}')
       s.page.raw(packet('version', session, { version: 2 }))
       s.page.raw(
         packet('prototype', session, {
           data: { constructor: { prototype: { polluted: true } } },
-        })
+        }),
       )
       await tick()
       expect(received).toEqual([])
@@ -374,14 +360,14 @@ describe('MAIN bridge', () => {
         {},
         raw.replace(
           '"data":1',
-          `"data":${'['.repeat(depth)}1${']'.repeat(depth)}`
-        )
+          `"data":${'['.repeat(depth)}1${']'.repeat(depth)}`,
+        ),
       )
       await tick()
       // Depending on the engine, JSON.parse either parses it (then messaging
       // rejects it) or throws (then it is dropped). Neither path overflows.
       const reply = s.page.packets.find(
-        (p) => p.value.id === 'deep' && p.value.type === 'reply'
+        (p) => p.value.id === 'deep' && p.value.type === 'reply',
       )
       if (reply)
         expect(reply.value).toMatchObject({
@@ -389,7 +375,7 @@ describe('MAIN bridge', () => {
           error: { code: 'SERIALIZATION_ERROR' },
         })
       await expect(
-        s.main.send('text', 'x'.repeat(1048577))
+        s.main.send('text', 'x'.repeat(1048577)),
       ).rejects.toMatchObject({ code: 'SERIALIZATION_ERROR' })
       expect(received).toEqual([large])
       expect(await s.main.send('echo', 4)).toBe(4)
@@ -412,7 +398,7 @@ describe('MAIN bridge', () => {
     try {
       await s.main.ready()
       const values = await Promise.all(
-        Array.from({ length: 300 }, (_, i) => s.main.send('echo', i))
+        Array.from({ length: 300 }, (_, i) => s.main.send('echo', i)),
       )
       expect(values).toEqual(Array.from({ length: 300 }, (_, i) => i))
       expect(peak).toBe(1)
@@ -433,14 +419,14 @@ describe('MAIN bridge', () => {
     })
     try {
       await s.main.ready()
-      const session = String(s.page.packets[0]!.value.session)
+      const session = String(s.page.packets[0]?.value.session)
       s.page.raw(packet('once', session))
       await tick()
       s.page.raw(packet('once', session))
       await tick()
       expect(calls).toBe(1)
       expect(
-        s.page.packets.find((p) => p.value.id === 'once')?.value
+        s.page.packets.find((p) => p.value.id === 'once')?.value,
       ).toMatchObject({ ok: false, error: { code: 'VALIDATION_ERROR' } })
       finish(1)
       await tick()
@@ -466,17 +452,19 @@ describe('MAIN bridge', () => {
     })
     try {
       await s.main.ready()
-      const first = s.main.send('echo', 1, { timeoutMs: 1000 })
+      const first = s.main
+        .to({ context: 'background' }, { timeoutMs: 1000 })
+        .send('echo', 1)
       await tick()
       await expect(
-        s.main.send('echo', 2, { timeoutMs: 30 })
+        s.main.to({ context: 'background' }, { timeoutMs: 30 }).send('echo', 2),
       ).rejects.toMatchObject({ code: 'TIMEOUT' })
       finish(1)
       expect(await first).toBe(1)
       await tick()
       expect(calls).toBe(1)
       expect(
-        (s.bridge as unknown as { pending: Map<string, unknown> }).pending.size
+        (s.bridge as unknown as { pending: Map<string, unknown> }).pending.size,
       ).toBe(0)
     } finally {
       await s.cleanup()
@@ -495,13 +483,7 @@ describe('MAIN bridge', () => {
       other.on('title', () => 'second')
       await other.ready()
       expect(
-        await s.bg.send(
-          'title',
-          undefined,
-          { target: mainTarget },
-          'send',
-          new Set()
-        )
+        await s.bg.send({ name: 'title', target: mainTarget, mode: 'send' }),
       ).toBe('second')
     } finally {
       other.dispose()
@@ -520,7 +502,7 @@ describe('MAIN bridge', () => {
     s.bridge.dispose()
     await expect(pending).rejects.toMatchObject({ code: 'TRANSPORT_CLOSED' })
     await expect(
-      s.main.send('echo', 1, { timeoutMs: 20 })
+      s.main.to({ context: 'background' }, { timeoutMs: 20 }).send('echo', 1),
     ).rejects.toMatchObject({ code: 'TIMEOUT' })
     await s.cleanup()
     expect(s.isolated.onMessage.listeners.size).toBe(0)
@@ -532,7 +514,7 @@ describe('MAIN bridge', () => {
     s.on('echo', () => new Promise(() => {}))
     try {
       await s.main.ready()
-      const oldSession = String(s.page.packets[0]!.value.session)
+      const oldSession = String(s.page.packets[0]?.value.session)
       const pending = s.main.send('echo', 1)
       void pending.catch(() => {})
       await tick()
@@ -543,22 +525,16 @@ describe('MAIN bridge', () => {
       s.page.lifecycle('pageshow', true)
       await s.main.ready()
       expect(
-        await s.bg.send(
-          'title',
-          undefined,
-          { target: mainTarget },
-          'send',
-          new Set()
-        )
+        await s.bg.send({ name: 'title', target: mainTarget, mode: 'send' }),
       ).toBe('restored')
       const current = s.page.packets
         .filter((p) => p.value.type === 'hello')
-        .at(-1)!.value.session
+        .at(-1)?.value.session
       expect(current).not.toBe(oldSession)
       s.page.raw(packet('old-generation', oldSession))
       await tick()
       expect(
-        s.bus.sends.filter((v) => (v as { name?: string }).name === 'echo')
+        s.bus.sends.filter((v) => (v as { name?: string }).name === 'echo'),
       ).toHaveLength(1)
     } finally {
       await s.cleanup()
@@ -577,18 +553,18 @@ test('forged page responses remain untrusted and must pass the response validato
       [123, false],
       ['page-forged', true],
     ] as const) {
-      const pending = s.bg.send(
-        'title',
-        undefined,
-        { target: mainTarget, timeoutMs: 80 },
-        'send',
-        new Set()
-      )
+      const pending = s.bg.send({
+        name: 'title',
+        target: mainTarget,
+        timeoutMs: 80,
+        mode: 'send',
+      })
       void pending.catch(() => {})
       await tick()
       const request = s.page.packets
         .filter((p) => p.value.type === 'request' && p.value.name === 'title')
-        .at(-1)!.value
+        .at(-1)?.value
+      if (!request) throw Error('Missing request packet')
       s.page.raw({
         protocol: PAGE_PROTOCOL,
         version: 1,
@@ -621,17 +597,16 @@ test('MAIN proxy recovers after router restart without an idle reconnect', async
     router.stop()
     await tick()
     expect(s.bus.connects).toBe(connects)
-    const restarted = new MessageHub(s.bus.background!.env)
+    if (!s.bus.background) throw Error('Missing background realm')
+    const restarted = new MessageHub(s.bus.background.env)
     const stop = restarted.startBackground()
     try {
       expect(
-        await restarted.send(
-          'title',
-          undefined,
-          { target: mainTarget },
-          'send',
-          new Set()
-        )
+        await restarted.send({
+          name: 'title',
+          target: mainTarget,
+          mode: 'send',
+        }),
       ).toBe('after restart')
       expect(s.bus.probes.length).toBeGreaterThan(0)
     } finally {
@@ -647,13 +622,12 @@ test('MAIN in-flight unsubscribe closes requests and timeout frees incoming work
   const stop = s.main.on('title', () => new Promise(() => {}))
   try {
     await s.main.ready()
-    const pending = s.bg.send(
-      'title',
-      undefined,
-      { target: mainTarget, timeoutMs: 100 },
-      'send',
-      new Set()
-    )
+    const pending = s.bg.send({
+      name: 'title',
+      target: mainTarget,
+      timeoutMs: 100,
+      mode: 'send',
+    })
     void pending.catch(() => {})
     await tick()
     stop()
@@ -662,17 +636,16 @@ test('MAIN in-flight unsubscribe closes requests and timeout frees incoming work
     s.main.on('title', () => new Promise(() => {}))
     await s.main.ready()
     await expect(
-      s.bg.send(
-        'title',
-        undefined,
-        { target: mainTarget, timeoutMs: 20 },
-        'send',
-        new Set()
-      )
+      s.bg.send({
+        name: 'title',
+        target: mainTarget,
+        timeoutMs: 20,
+        mode: 'send',
+      }),
     ).rejects.toMatchObject({ code: 'TIMEOUT' })
     await tick()
     expect(
-      (s.bridge as unknown as { pending: Map<string, unknown> }).pending.size
+      (s.bridge as unknown as { pending: Map<string, unknown> }).pending.size,
     ).toBe(0)
   } finally {
     await s.cleanup()
@@ -692,12 +665,19 @@ test('unauthorized handlers, invalid policies and duplicate channels fail closed
       ...policy(),
       channel: 'another',
       fromPage: {
-        echo: { target: { context: 'background' }, validateData: number },
+        echo: {
+          target: { context: 'background' },
+          validateData: 'not-a-function',
+        },
       },
     }
     expect(
       () =>
-        new IsolatedBridge(s.realm, invalid as unknown as RuntimePolicy, s.page)
+        new IsolatedBridge(
+          s.realm,
+          invalid as unknown as RuntimePolicy,
+          s.page,
+        ),
     ).toThrow()
   } finally {
     await s.cleanup()
@@ -736,21 +716,24 @@ test('8 by 8 routing matrix includes MAIN with fixed policies in both directions
     return { context }
   }
   const options = policy()
+  const fromPage = (options.fromPage ??= {})
   for (const context of contexts)
-    options.fromPage[`matrix:${context}`] = {
+    fromPage[`matrix:${context}`] = {
       target: targetFor(context),
       validateData: string,
       validateResponse: string,
     }
-  options.toPage['matrix:MAIN'] = {
+  const toPage = (options.toPage ??= {})
+  toPage['matrix:MAIN'] = {
     validateData: string,
     validateResponse: string,
   }
   const s = setup(options)
   const owner = {}
-  const page = PageClient.create<
-    Record<string, { data: string; response: string }>
-  >('public', s.page)
+  const page = PageClient.create<Record<string, (data: string) => string>>(
+    'public',
+    s.page,
+  )
   const realms = new Map<string, MessageHub>([
     ['background', s.bg],
     ['content-script', s.realm],
@@ -763,13 +746,13 @@ test('8 by 8 routing matrix includes MAIN with fixed policies in both directions
           page.on('matrix:MAIN', (data, sender) => {
             expect(sender.trust).toBe(data === 'MAIN' ? 'page' : 'extension')
             return 'MAIN'
-          })
+          }),
         )
       } else {
         let realm = realms.get(context)
         if (!realm) {
           realm = new MessageHub(
-            s.bus.realm(context, { documentId: context }).env
+            s.bus.realm(context, { documentId: context }).env,
           )
           realms.set(context, realm)
         }
@@ -777,7 +760,7 @@ test('8 by 8 routing matrix includes MAIN with fixed policies in both directions
           realm.on(owner, `matrix:${context}`, (data, sender) => {
             expect(sender.trust).toBe(data === 'MAIN' ? 'page' : 'extension')
             return context
-          })
+          }),
         )
       }
     }
@@ -785,18 +768,16 @@ test('8 by 8 routing matrix includes MAIN with fixed policies in both directions
     await page.ready()
     for (const from of contexts)
       for (const to of contexts) {
+        const senderRealm = realms.get(from)
         const value =
           from === 'MAIN'
             ? await page.send(`matrix:${to}`, from)
-            : await realms
-                .get(from)!
-                .send(
-                  `matrix:${to}`,
-                  from,
-                  { target: targetFor(to) },
-                  'send',
-                  new Set()
-                )
+            : await senderRealm?.send({
+                name: `matrix:${to}`,
+                data: from,
+                target: targetFor(to),
+                mode: 'send',
+              })
         expect(value).toBe(to)
       }
   } finally {
@@ -823,22 +804,14 @@ test('independent documents never share a page transport or borrow frame identit
   try {
     await Promise.all([s.main.ready(), page.ready()])
     expect(
-      await s.bg.send(
-        'title',
-        undefined,
-        { target: mainTarget },
-        'send',
-        new Set()
-      )
+      await s.bg.send({ name: 'title', target: mainTarget, mode: 'send' }),
     ).toBe('top')
     expect(
-      await s.bg.send(
-        'title',
-        undefined,
-        { target: { ...mainTarget, frameId: 1, documentId: 'iframe' } },
-        'send',
-        new Set()
-      )
+      await s.bg.send({
+        name: 'title',
+        target: { ...mainTarget, frameId: 1, documentId: 'iframe' },
+        mode: 'send',
+      }),
     ).toBe('iframe')
     let sender: MessageSender | undefined
     s.on('echo', (v, from) => {
@@ -852,13 +825,76 @@ test('independent documents never share a page transport or borrow frame identit
       documentId: 'iframe',
       trust: 'page',
     })
-    await expect(
-      page.send('echo', 1, { target: mainTarget })
-    ).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
+    await expect(page.to(mainTarget).send('echo', 1)).rejects.toMatchObject({
+      code: 'ACCESS_DENIED',
+    })
   } finally {
     page.dispose()
     bridge.dispose()
     await realm.ready()
     await s.cleanup()
   }
+})
+
+test('omitted validators default to undefined input and discard void responses safely', async () => {
+  const s = setup({
+    channel: 'public',
+    allowedOrigins: ['https://example.com'],
+    fromPage: {
+      nothing: { target: { context: 'background' } },
+    },
+    toPage: {
+      nothing: {},
+    },
+  })
+  // Even if a handler returns a value (assignable to () => void in TS),
+  // omitting validateResponse discards it instead of leaking it to the page.
+  s.on('nothing', () => 'secret-leak')
+  let receivedSender: MessageSender | undefined
+  const stop = s.main.on('nothing', (_data, sender) => {
+    receivedSender = sender
+    return 'page-junk' as unknown as void
+  })
+  try {
+    await s.main.ready()
+    expect(await s.main.send('nothing')).toBeUndefined()
+    await expect(
+      (s.main.send as (name: string, data?: unknown) => Promise<unknown>)(
+        'nothing',
+        'unexpected',
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    const popoutSender = new MessageHub(
+      s.bus.realm('popout', {
+        url: 'chrome-extension://test-extension/ui.html?__webext_utils_popout=secret_token_123456#private',
+        tab: { id: 99, windowId: 55 },
+        documentId: 'secret-doc',
+      }).env,
+    )
+    expect(
+      await popoutSender.send({
+        name: 'nothing',
+        target: mainTarget,
+        mode: 'send',
+      }),
+    ).toBeUndefined()
+    // Sensitive sender fields (URL, popout token, tab/window/document IDs) never leak to MAIN.
+    expect(receivedSender).toEqual({
+      id: 'test-extension',
+      context: 'extension-page',
+      trust: 'extension',
+    })
+    expect(JSON.stringify(s.page.packets)).not.toContain('secret_token_123456')
+  } finally {
+    stop()
+    await s.cleanup()
+  }
+})
+
+test('PageClient dispose rejects pending subscription ready', async () => {
+  const s = setup()
+  const sub = s.main.on('title', () => 'title')
+  s.main.dispose()
+  await expect(sub.ready).rejects.toMatchObject({ code: 'TRANSPORT_CLOSED' })
+  await s.cleanup()
 })

@@ -3,15 +3,19 @@ import { join } from 'node:path'
 
 // A fresh profile and temporary add-on only. On macOS 27 use LaunchServices:
 // direct exec cannot read app data (Mozilla bug 2060476).
-export async function launchFirefox(profile: string, addon: string) {
+export async function launchFirefox(
+  profile: string,
+  addon: string,
+): Promise<{ info: Record<string, unknown>; close: () => Promise<void> }> {
   const freePort = () => {
     const probe = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
       fetch: () => new Response(''),
     })
-    const port = probe.port!
-    probe.stop(true)
+    const { port } = probe
+    void probe.stop(true)
+    if (port === undefined) throw Error('Failed to allocate port')
     return port
   }
   const port = freePort(),
@@ -28,7 +32,7 @@ export async function launchFirefox(profile: string, addon: string) {
   async function request(
     path: string,
     body?: unknown,
-    method = body === undefined ? 'GET' : 'POST'
+    method = body === undefined ? 'GET' : 'POST',
   ): Promise<unknown> {
     const response = await fetch(`${base}${path}`, {
       method,
@@ -48,12 +52,16 @@ export async function launchFirefox(profile: string, addon: string) {
     if (sessionId) {
       try {
         await request(`/session/${sessionId}`, undefined, 'DELETE')
-      } catch {}
+      } catch {
+        /* Best-effort session cleanup. */
+      }
     }
     if (pid) {
       try {
         process.kill(pid, 'SIGTERM')
-      } catch {}
+      } catch {
+        /* Process may already have exited. */
+      }
     }
     driver?.kill('SIGTERM')
     if (driver) await driver.exited
@@ -68,7 +76,7 @@ export async function launchFirefox(profile: string, addon: string) {
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("browser.aboutwelcome.enabled", false);
-`
+`,
       )
       const app = binary.slice(0, binary.indexOf('.app/') + 4)
       if (!app.endsWith('.app'))
@@ -86,7 +94,7 @@ user_pref("browser.aboutwelcome.enabled", false);
           '--marionette',
           '-headless',
         ],
-        { stdout: 'inherit', stderr: 'inherit' }
+        { stdout: 'inherit', stderr: 'inherit' },
       )
     }
     driver = Bun.spawn(
@@ -98,7 +106,7 @@ user_pref("browser.aboutwelcome.enabled", false);
           ? ['--connect-existing', '--marionette-port', String(marionette)]
           : []),
       ],
-      { stdout: 'inherit', stderr: 'inherit' }
+      { stdout: 'inherit', stderr: 'inherit' },
     )
     const deadline = Date.now() + 20000
     while (true) {

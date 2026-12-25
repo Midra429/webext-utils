@@ -1,143 +1,183 @@
-import type { ErrorCode } from '../internal/errors'
-import type { PopoutRecord } from '../internal/popout-record'
 import type { Unsubscribe } from '../internal/types'
+import type { ReadyPopoutRecord, SavedPopoutRecord } from './rpc'
 import type { PopoutBounds, PopoutOptions } from './types'
 
-import { webextContext } from '../context'
-import { nativeMethod, object, validId } from '../internal/browser'
-import { WebextError } from '../internal/errors'
+import { getContext } from '../context'
+import { asRecord, getNativeMethod, isValidId } from '../internal/browser'
 import {
   POPOUT_KEY_PREFIX,
   POPOUT_PARAM,
-  popoutPage,
-  popoutToken,
-} from '../internal/popout-record'
+  POPOUT_TOKEN_PATTERN,
+} from '../internal/constants'
+import { WebextError } from '../internal/errors'
+import { parsePopoutToken, stripPopoutParam } from '../internal/popout-record'
 import { isExtensionUrl, parseUrl } from '../internal/url'
-import { Environment } from '../messaging/environment'
-import { MessageHub, currentHub } from '../messaging/hub'
-import { webextSidePanel } from '../side-panel'
-import { call, convert, fail, id, options, page, root } from './utils'
+import { BrowserEnvironment } from '../messaging/environment'
+import { currentHub } from '../messaging/hub'
+import { getSidePanelPage } from '../side-panel/page'
+import {
+  assertPopoutId,
+  callPopoutNative,
+  convertPopoutError,
+  failPopout,
+  getPopoutRootUrl,
+  normalizePopoutPage,
+  parsePopoutOptions,
+} from './options'
+import { POPOUT_RPC_NAME, requestPopoutFromPage } from './rpc'
 
-const TOKEN = /^[\w-]{16,128}$/
-const RPC = '__webext_utils__popout_rpc_v1'
-type Saved = Omit<PopoutRecord, 'status' | 'windowId' | 'tabId'> & {
-  status: 'pending' | 'ready'
-  windowId?: number
-  tabId?: number
-  options: PopoutOptions
-  bounds: PopoutBounds
-}
-export type Ready = Saved & { status: 'ready'; windowId: number; tabId: number }
-const key = (token: string) => `${POPOUT_KEY_PREFIX}${token}`
+const storageKeyForToken = (token: string) => `${POPOUT_KEY_PREFIX}${token}`
 
-function saved(value: unknown, name: string): Saved | undefined {
-  const v = object(value)
+function parseSavedRecord(
+  value: unknown,
+  storageKey: string,
+): SavedPopoutRecord | undefined {
+  const record = asRecord(value)
   if (
-    !v ||
-    v.version !== 1 ||
-    typeof v.token !== 'string' ||
-    !TOKEN.test(v.token) ||
-    name !== key(v.token) ||
-    !['pending', 'ready'].includes(String(v.status))
-  )
+    !record ||
+    record.version !== 1 ||
+    typeof record.token !== 'string' ||
+    !POPOUT_TOKEN_PATTERN.test(record.token) ||
+    storageKey !== storageKeyForToken(record.token) ||
+    (record.status !== 'pending' && record.status !== 'ready')
+  ) {
     return undefined
+  }
   try {
-    const opts = options(v.options)
+    const parsedOptions = parsePopoutOptions(record.options)
     if (
-      v.page !== page(v.page) ||
-      v.source !== opts.source ||
-      opts.page !== v.page ||
-      v.associatedTabId !== opts.associatedTabId ||
-      !object(v.bounds)
-    )
+      record.page !== normalizePopoutPage(record.page) ||
+      record.source !== parsedOptions.source ||
+      parsedOptions.page !== record.page ||
+      record.associatedTabId !== parsedOptions.associatedTabId ||
+      !asRecord(record.bounds)
+    ) {
       return undefined
-    if (v.status === 'ready' && (!validId(v.windowId) || !validId(v.tabId)))
+    }
+    if (
+      record.status === 'ready' &&
+      (!isValidId(record.windowId) || !isValidId(record.tabId))
+    ) {
       return undefined
-    return v as unknown as Saved
+    }
+    return record as unknown as SavedPopoutRecord
   } catch {
     return undefined
   }
 }
-function bounds(window: Record<string, unknown>): PopoutBounds {
+
+function extractWindowBounds(
+  windowInfo: Record<string, unknown>,
+): PopoutBounds {
   return Object.fromEntries(
-    ['width', 'height', 'left', 'top']
-      .filter((k) => Number.isSafeInteger(window[k]))
-      .map((k) => [k, window[k]])
+    (['width', 'height', 'left', 'top'] as const)
+      .filter((key) => Number.isSafeInteger(windowInfo[key]))
+      .map((key) => [key, windowInfo[key]]),
   )
 }
 
 /** Background is the only writer. One Web Lock covers recovery, reuse and events. */
 export class PopoutManager {
   private started = false
-  private records = new Map<string, Saved>()
+  private records = new Map<string, SavedPopoutRecord>()
   private reconciled = false
+
   async locked<T>(work: () => Promise<T>): Promise<T> {
     const locks = globalThis.navigator?.locks
-    if (!locks)
-      fail('UNSUPPORTED_OPERATION', 'popout の管理には Web Locks が必要です')
+    if (!locks) {
+      failPopout(
+        'UNSUPPORTED_OPERATION',
+        'popout の管理には Web Locks が必要です',
+      )
+    }
     return await locks.request(`${POPOUT_KEY_PREFIX}manager`, work)
   }
-  private async write(record: Saved): Promise<void> {
-    await call(['storage', 'session', 'set'], { [key(record.token)]: record })
+
+  private async writeRecord(record: SavedPopoutRecord): Promise<void> {
+    await callPopoutNative(['storage', 'session', 'set'], {
+      [storageKeyForToken(record.token)]: record,
+    })
     this.records.set(record.token, record)
   }
-  private async remove(token: string): Promise<void> {
-    await call(['storage', 'session', 'remove'], key(token))
+
+  private async removeRecord(token: string): Promise<void> {
+    await callPopoutNative(
+      ['storage', 'session', 'remove'],
+      storageKeyForToken(token),
+    )
     this.records.delete(token)
   }
-  async reconcile(attempt = 0): Promise<Ready[]> {
-    const entries = object(await call(['storage', 'session', 'get'], null))
-    if (!entries) fail('NATIVE_ERROR', 'ブラウザから取得した状態が不正です')
-    this.records.clear()
-    for (const [name, value] of Object.entries(entries)) {
-      if (!name.startsWith(POPOUT_KEY_PREFIX)) continue
-      const record = saved(value, name)
-      if (record) this.records.set(record.token, record)
-      else await call(['storage', 'session', 'remove'], name)
+
+  async reconcile(attempt = 0): Promise<ReadyPopoutRecord[]> {
+    const entries = asRecord(
+      await callPopoutNative(['storage', 'session', 'get'], null),
+    )
+    if (!entries) {
+      failPopout('NATIVE_ERROR', 'ブラウザから取得した状態が不正です')
     }
-    const windows = await call(['windows', 'getAll'], { populate: true })
-    if (!Array.isArray(windows))
-      fail('NATIVE_ERROR', 'ブラウザから取得した状態が不正です')
-    const live = windows.map(object).filter((w) => !!w)
-    const records: Ready[] = []
+
+    this.records.clear()
+    for (const [storageKey, value] of Object.entries(entries)) {
+      if (!storageKey.startsWith(POPOUT_KEY_PREFIX)) continue
+      const record = parseSavedRecord(value, storageKey)
+      if (record) this.records.set(record.token, record)
+      else await callPopoutNative(['storage', 'session', 'remove'], storageKey)
+    }
+
+    const windows = await callPopoutNative(['windows', 'getAll'], {
+      populate: true,
+    })
+    if (!Array.isArray(windows)) {
+      failPopout('NATIVE_ERROR', 'ブラウザから取得した状態が不正です')
+    }
+
+    const liveWindows = windows
+      .map(asRecord)
+      .filter((win): win is Record<string, unknown> => Boolean(win))
+    const readyRecords: ReadyPopoutRecord[] = []
+
     for (const record of this.records.values()) {
       const matches: {
         window: Record<string, unknown>
         tab: Record<string, unknown>
       }[] = []
-      for (const window of live) {
+
+      for (const win of liveWindows) {
         if (
-          window.type !== 'popup' ||
-          !validId(window.id) ||
-          !Array.isArray(window.tabs)
-        )
+          win.type !== 'popup' ||
+          !isValidId(win.id) ||
+          !Array.isArray(win.tabs)
+        ) {
           continue
-        for (const item of window.tabs) {
-          const tab = object(item),
-            url = parseUrl(tab?.url)
+        }
+        for (const item of win.tabs) {
+          const tab = asRecord(item)
+          const url = parseUrl(tab?.url)
           if (
             tab &&
-            validId(tab.id) &&
-            tab.windowId === window.id &&
+            isValidId(tab.id) &&
+            tab.windowId === win.id &&
             url &&
-            isExtensionUrl(url, root()) &&
-            popoutToken(url) === record.token &&
-            popoutPage(url) === record.page
-          )
-            matches.push({ window, tab })
+            isExtensionUrl(url, getPopoutRootUrl()) &&
+            parsePopoutToken(url) === record.token &&
+            stripPopoutParam(url) === record.page
+          ) {
+            matches.push({ window: win, tab })
+          }
         }
       }
+
       // Firefox may return a newly created popup before its initial navigation
       // leaves about:blank. A loading placeholder is not proof of navigation away.
       if (
-        !matches.length &&
-        live.some(
-          (w) =>
-            w.type === 'popup' &&
-            (record.status === 'pending' || w.id === record.windowId) &&
-            Array.isArray(w.tabs) &&
-            w.tabs.some((item) => {
-              const tab = object(item)
+        matches.length === 0 &&
+        liveWindows.some(
+          (win) =>
+            win.type === 'popup' &&
+            (record.status === 'pending' || win.id === record.windowId) &&
+            Array.isArray(win.tabs) &&
+            win.tabs.some((item) => {
+              const tab = asRecord(item)
               return (
                 tab &&
                 (record.status === 'pending' || tab.id === record.tabId) &&
@@ -146,187 +186,232 @@ export class PopoutManager {
                   tab.url === '' ||
                   tab.url === undefined)
               )
-            })
+            }),
         )
       ) {
-        if (attempt >= 40)
-          fail(
+        if (attempt >= 40) {
+          failPopout(
             'CONTEXT_UNAVAILABLE',
-            'popout の最初の読み込みがまだ完了していません'
+            'popout の最初の読み込みがまだ完了していません',
           )
+        }
         await new Promise((resolve) => setTimeout(resolve, 25))
         return await this.reconcile(attempt + 1)
       }
+
       if (record.status === 'pending') {
-        if (matches.length > 1)
-          fail(
+        if (matches.length > 1) {
+          failPopout(
             'INVALID_ARGUMENT',
-            '作成中の popout に一致するウィンドウが複数あります'
+            '作成中の popout に一致するウィンドウが複数あります',
           )
+        }
         const match = matches[0]
         if (!match) {
-          await this.remove(record.token)
+          await this.removeRecord(record.token)
           continue
         }
-        const ready: Ready = {
+        const ready: ReadyPopoutRecord = {
           ...record,
           status: 'ready',
           windowId: match.window.id as number,
           tabId: match.tab.id as number,
-          bounds: bounds(match.window),
+          bounds: extractWindowBounds(match.window),
         }
-        await this.write(ready)
-        records.push(ready)
+        await this.writeRecord(ready)
+        readyRecords.push(ready)
       } else {
         const match = matches.find(
-          (m) => m.window.id === record.windowId && m.tab.id === record.tabId
+          (candidate) =>
+            candidate.window.id === record.windowId &&
+            candidate.tab.id === record.tabId,
         )
-        if (!match) {
-          await this.remove(record.token)
+        if (
+          !match ||
+          record.windowId === undefined ||
+          record.tabId === undefined
+        ) {
+          await this.removeRecord(record.token)
           continue
         }
-        records.push({
+        readyRecords.push({
           ...record,
           status: 'ready',
-          windowId: record.windowId!,
-          tabId: record.tabId!,
-          bounds: bounds(match.window),
+          windowId: record.windowId,
+          tabId: record.tabId,
+          bounds: extractWindowBounds(match.window),
         })
       }
     }
+
     this.reconciled = true
-    return records
+    return readyRecords
   }
+
   /** Resolves the page of the source UI. The same steps run in every browser. */
-  private async resolvePage(
-    opts: PopoutOptions
+  private async resolveSourcePage(
+    opts: PopoutOptions,
   ): Promise<PopoutOptions & { page: string }> {
-    if (opts.page !== undefined) return { ...opts, page: page(opts.page) }
-    if (opts.source === 'side-panel')
-      return { ...opts, page: page(await webextSidePanel.getPage()) }
-    let target = opts.sourceTarget
-    if (target?.windowId !== undefined) {
-      const tabs = await call(['tabs', 'query'], {
-        active: true,
-        windowId: target.windowId,
-      })
-      const tab =
-        Array.isArray(tabs) && tabs.length === 1 ? object(tabs[0]) : undefined
-      if (!validId(tab?.id))
-        fail(
-          'CONTEXT_UNAVAILABLE',
-          '元のウィンドウにアクティブなタブがありません。page を指定してください'
-        )
-      target = { tabId: tab.id }
+    if (opts.page !== undefined) {
+      return { ...opts, page: normalizePopoutPage(opts.page) }
     }
-    const value = nativeMethod('action', 'getPopup')
-      ? await call(['action', 'getPopup'], target ?? {})
-      : object(object(await call(['runtime', 'getManifest']))?.action)
-          ?.default_popup
-    if (value === undefined || value === '')
-      fail(
+    if (opts.source === 'side-panel') {
+      return {
+        ...opts,
+        page: normalizePopoutPage(await getSidePanelPage()),
+      }
+    }
+
+    let sourceTarget = opts.sourceTarget
+    if (sourceTarget?.windowId !== undefined) {
+      const tabs = await callPopoutNative(['tabs', 'query'], {
+        active: true,
+        windowId: sourceTarget.windowId,
+      })
+      const activeTab =
+        Array.isArray(tabs) && tabs.length === 1 ? asRecord(tabs[0]) : undefined
+      if (!isValidId(activeTab?.id)) {
+        failPopout(
+          'CONTEXT_UNAVAILABLE',
+          '元のウィンドウにアクティブなタブがありません。page を指定してください',
+        )
+      }
+      sourceTarget = { tabId: activeTab.id }
+    }
+
+    const popupPath = getNativeMethod('action', 'getPopup')
+      ? await callPopoutNative(['action', 'getPopup'], sourceTarget ?? {})
+      : asRecord(
+          asRecord(await callPopoutNative(['runtime', 'getManifest']))?.action,
+        )?.default_popup
+    if (popupPath === undefined || popupPath === '') {
+      failPopout(
         'CONTEXT_UNAVAILABLE',
-        'popup のページを特定できません。page を明示してください'
+        'popup のページを特定できません。page を明示してください',
       )
+    }
+
     return {
       ...opts,
-      ...(target ? { sourceTarget: target } : {}),
-      page: page(value),
+      ...(sourceTarget ? { sourceTarget } : {}),
+      page: normalizePopoutPage(popupPath),
     }
   }
-  async open(value: unknown): Promise<Ready> {
-    const opts = options(value)
+
+  async open(value: unknown): Promise<ReadyPopoutRecord> {
+    const parsedOptions = parsePopoutOptions(value)
     return await this.locked(async () => {
-      const resolved = await this.resolvePage(opts)
+      const resolved = await this.resolveSourcePage(parsedOptions)
       const records = await this.reconcile()
+
       if (resolved.reuseKey !== undefined) {
-        const existing = records.filter(
-          (r) => r.options.reuseKey === resolved.reuseKey
+        const matching = records.filter(
+          (record) => record.options.reuseKey === resolved.reuseKey,
         )
-        if (existing.length > 1)
-          fail('INVALID_ARGUMENT', '同じ reuseKey の記録が重複しています')
-        const record = existing[0]
-        if (record) {
+        if (matching.length > 1) {
+          failPopout('INVALID_ARGUMENT', '同じ reuseKey の記録が重複しています')
+        }
+        const existing = matching[0]
+        if (existing) {
           if (
-            record.source !== resolved.source ||
-            record.page !== resolved.page ||
-            record.associatedTabId !== resolved.associatedTabId
-          )
-            fail(
+            existing.source !== resolved.source ||
+            existing.page !== resolved.page ||
+            existing.associatedTabId !== resolved.associatedTabId
+          ) {
+            failPopout(
               'INVALID_ARGUMENT',
-              '同じ reuseKey に異なる設定が指定されました'
+              '同じ reuseKey に異なる設定が指定されました',
             )
-          await call(['windows', 'update'], record.windowId, { focused: true })
-          return record
+          }
+          await callPopoutNative(['windows', 'update'], existing.windowId, {
+            focused: true,
+          })
+          return existing
         }
       }
+
       // Preflight before the first persistent mutation.
       for (const path of [
         ['windows', 'create'],
         ['windows', 'remove'],
         ['storage', 'session', 'set'],
         ['storage', 'session', 'remove'],
-      ])
-        if (!nativeMethod(...path))
-          fail('UNSUPPORTED_OPERATION', `${path.join('.')} がありません`)
+      ]) {
+        if (!getNativeMethod(...path)) {
+          failPopout('UNSUPPORTED_OPERATION', `${path.join('.')} がありません`)
+        }
+      }
+
       const token = crypto.randomUUID()
-      const requested = {
+      const requestedBounds = {
         width: resolved.width ?? 480,
         height: resolved.height ?? 720,
         ...(resolved.left === undefined ? {} : { left: resolved.left }),
         ...(resolved.top === undefined ? {} : { top: resolved.top }),
       }
-      const record: Saved = {
+
+      const pendingRecord: SavedPopoutRecord = {
         version: 1,
         status: 'pending',
         token,
         source: resolved.source,
         page: resolved.page,
         options: resolved,
-        bounds: requested,
+        bounds: requestedBounds,
         ...(resolved.associatedTabId === undefined
           ? {}
           : { associatedTabId: resolved.associatedTabId }),
       }
-      await this.write(record)
-      const url = new URL(record.page)
-      url.searchParams.set(POPOUT_PARAM, token)
-      let created: Record<string, unknown> | undefined
+      await this.writeRecord(pendingRecord)
+
+      const targetUrl = new URL(pendingRecord.page)
+      targetUrl.searchParams.set(POPOUT_PARAM, token)
+
+      let createdWindow: Record<string, unknown> | undefined
       try {
-        created = object(
-          await call(['windows', 'create'], {
+        createdWindow = asRecord(
+          await callPopoutNative(['windows', 'create'], {
             type: 'popup',
-            url: url.href,
-            ...requested,
+            url: targetUrl.href,
+            ...requestedBounds,
             focused: resolved.focused ?? true,
-          })
+          }),
         )
-        if (!validId(created?.id))
-          fail('NATIVE_ERROR', '作成したウィンドウの ID を取得できません')
-        const tabs = Array.isArray(created.tabs)
-          ? created.tabs
-          : await call(['tabs', 'query'], { windowId: created.id })
-        const tab =
-          Array.isArray(tabs) && tabs.length === 1 ? object(tabs[0]) : undefined
-        if (!validId(tab?.id))
-          fail(
-            'NATIVE_ERROR',
-            '作成したウィンドウのタブを 1 つに特定できません'
-          )
-        const ready: Ready = {
-          ...record,
-          status: 'ready',
-          windowId: created.id,
-          tabId: tab.id,
-          bounds: bounds(created),
+        if (!isValidId(createdWindow?.id)) {
+          failPopout('NATIVE_ERROR', '作成したウィンドウの ID を取得できません')
         }
-        await this.write(ready)
-        return ready
+
+        const tabs = Array.isArray(createdWindow.tabs)
+          ? createdWindow.tabs
+          : await callPopoutNative(['tabs', 'query'], {
+              windowId: createdWindow.id,
+            })
+        const createdTab =
+          Array.isArray(tabs) && tabs.length === 1
+            ? asRecord(tabs[0])
+            : undefined
+        if (!isValidId(createdTab?.id)) {
+          failPopout(
+            'NATIVE_ERROR',
+            '作成したウィンドウのタブを 1 つに特定できません',
+          )
+        }
+
+        const readyRecord: ReadyPopoutRecord = {
+          ...pendingRecord,
+          status: 'ready',
+          windowId: createdWindow.id,
+          tabId: createdTab.id,
+          bounds: extractWindowBounds(createdWindow),
+        }
+        await this.writeRecord(readyRecord)
+        return readyRecord
       } catch (cause) {
         try {
-          if (validId(created?.id))
-            await call(['windows', 'remove'], created.id)
-          await this.remove(token)
+          if (isValidId(createdWindow?.id)) {
+            await callPopoutNative(['windows', 'remove'], createdWindow.id)
+          }
+          await this.removeRecord(token)
         } catch (compensation) {
           throw new WebextError(
             'NATIVE_ERROR',
@@ -335,98 +420,122 @@ export class PopoutManager {
             {
               cause,
               details: {
-                windowId: created?.id,
-                compensation: convert(compensation),
+                windowId: createdWindow?.id,
+                compensation: convertPopoutError(compensation),
               },
-            }
+            },
           )
         }
-        throw convert(cause)
+        throw convertPopoutError(cause)
       }
     })
   }
-  async get(windowId: number): Promise<Ready | undefined> {
-    id(windowId)
+
+  async get(windowId: number): Promise<ReadyPopoutRecord | undefined> {
+    assertPopoutId(windowId)
     return await this.locked(async () =>
-      (await this.reconcile()).find((r) => r.windowId === windowId)
+      (await this.reconcile()).find((record) => record.windowId === windowId),
     )
   }
+
   async close(windowId: number, token?: string): Promise<void> {
-    id(windowId)
+    assertPopoutId(windowId)
     await this.locked(async () => {
       const record = (await this.reconcile()).find(
-        (r) =>
-          r.windowId === windowId && (token === undefined || r.token === token)
+        (candidate) =>
+          candidate.windowId === windowId &&
+          (token === undefined || candidate.token === token),
       )
       if (!record) return
       try {
-        await call(['windows', 'remove'], windowId)
+        await callPopoutNative(['windows', 'remove'], windowId)
       } catch (error) {
-        if (convert(error).code !== 'WINDOW_NOT_FOUND') throw error
+        if (convertPopoutError(error).code !== 'WINDOW_NOT_FOUND') throw error
       }
-      await this.remove(record.token)
+      await this.removeRecord(record.token)
     })
   }
-  async request(operation: string, value: unknown): Promise<Ready | undefined> {
+
+  async handleRequest(
+    operation: string,
+    value: unknown,
+  ): Promise<ReadyPopoutRecord | undefined> {
     if (operation === 'open') return await this.open(value)
-    const v = object(value)
-    id(v?.windowId)
-    if (operation === 'get') return await this.get(v.windowId)
+    const record = asRecord(value)
+    assertPopoutId(record?.windowId)
+    if (operation === 'get') return await this.get(record.windowId)
     if (operation === 'close') {
       await this.close(
-        v.windowId,
-        typeof v.token === 'string' ? v.token : undefined
+        record.windowId,
+        typeof record.token === 'string' ? record.token : undefined,
       )
-      return
+      return undefined
     }
-    return fail('INVALID_ARGUMENT', '不明な popout の操作です')
+    return failPopout('INVALID_ARGUMENT', '不明な popout の操作です')
   }
+
   startBackground(): Unsubscribe {
-    if (webextContext.get().kind !== 'background')
-      fail(
+    if (getContext().kind !== 'background') {
+      failPopout(
         'CONTEXT_UNAVAILABLE',
-        'popout の管理は Background で登録してください'
+        'popout の管理は Background で登録してください',
       )
-    if (this.started)
-      fail('INVALID_ARGUMENT', 'popout の Background はすでに登録されています')
-    const stops: Unsubscribe[] = []
+    }
+    if (this.started) {
+      failPopout(
+        'INVALID_ARGUMENT',
+        'popout の Background はすでに登録されています',
+      )
+    }
+
+    const cleanups: Unsubscribe[] = []
     try {
-      stops.push(
+      cleanups.push(currentHub().ensureBackgroundRouter())
+      cleanups.push(
         currentHub().on(
           {},
-          RPC,
+          POPOUT_RPC_NAME,
           async (value, sender) => {
             const url = parseUrl(sender.url)
-            if (sender.id !== new Environment().value('runtime', 'id'))
-              fail('ACCESS_DENIED', '送信元が他の拡張機能です')
+            if (sender.id !== new BrowserEnvironment().value('runtime', 'id')) {
+              failPopout('ACCESS_DENIED', '送信元が他の拡張機能です')
+            }
             if (
               sender.trust !== 'extension' ||
               sender.context !== 'extension-page' ||
               !url ||
-              !isExtensionUrl(url, root())
-            )
-              fail(
+              !isExtensionUrl(url, getPopoutRootUrl())
+            ) {
+              failPopout(
                 'ACCESS_DENIED',
-                'popout の RPC は拡張機能のページからのみ使えます'
+                'popout の RPC は拡張機能のページからのみ使えます',
               )
-            const v = object(value)
+            }
+            const payload = asRecord(value)
             if (
-              !v ||
-              typeof v.operation !== 'string' ||
-              Object.keys(v).some((k) => !['operation', 'value'].includes(k))
-            )
-              fail('INVALID_ARGUMENT', 'popout の要求が不正です')
+              !payload ||
+              typeof payload.operation !== 'string' ||
+              Object.keys(payload).some(
+                (key) => key !== 'operation' && key !== 'value',
+              )
+            ) {
+              failPopout('INVALID_ARGUMENT', 'popout の要求が不正です')
+            }
+
             try {
-              const result = await this.request(v.operation, v.value)
+              const result = await this.handleRequest(
+                payload.operation,
+                payload.value,
+              )
               return {
                 ok: true,
                 ...(result === undefined ? {} : { value: result }),
               }
             } catch (cause) {
-              const error = convert(cause)
-              const describe = (value: unknown) => {
-                const e = convert(value)
-                return { code: e.code, message: e.message }
+              const error = convertPopoutError(cause)
+              const summarize = (item: unknown) => {
+                const converted = convertPopoutError(item)
+                return { code: converted.code, message: converted.message }
               }
               return {
                 ok: false,
@@ -435,19 +544,19 @@ export class PopoutManager {
                   message: error.message,
                   ...(error.cause === undefined
                     ? {}
-                    : { cause: describe(error.cause) }),
+                    : { cause: summarize(error.cause) }),
                   ...(error.details === undefined
                     ? {}
                     : {
                         details: {
-                          ...(validId(error.details.windowId)
+                          ...(isValidId(error.details.windowId)
                             ? { windowId: error.details.windowId }
                             : {}),
                           ...(error.details.compensation === undefined
                             ? {}
                             : {
-                                compensation: describe(
-                                  error.details.compensation
+                                compensation: summarize(
+                                  error.details.compensation,
                                 ),
                               }),
                         },
@@ -456,16 +565,18 @@ export class PopoutManager {
               }
             }
           },
-          true
-        )
+          true,
+        ),
       )
-      let queued = false,
-        dirty = false
+
+      let queued = false
+      let dirty = false
       let active = true
-      stops.push(() => {
+      cleanups.push(() => {
         active = false
       })
-      const cleanup = () => {
+
+      const scheduleReconcile = () => {
         dirty = true
         if (queued) return
         queued = true
@@ -484,109 +595,91 @@ export class PopoutManager {
           }
         })()
       }
-      const relevant = (id: unknown, window = false) =>
+
+      const isRelevant = (id: unknown, isWindow = false) =>
         !this.reconciled ||
         [...this.records.values()].some(
-          (r) =>
-            r.status === 'pending' || (window ? r.windowId : r.tabId) === id
+          (record) =>
+            record.status === 'pending' ||
+            (isWindow ? record.windowId : record.tabId) === id,
         )
-      const events: [string[], (...args: unknown[]) => void][] = [
+
+      const nativeListeners: [string[], (...args: unknown[]) => void][] = [
         [
           ['windows', 'onRemoved'],
-          (id) => {
-            if (relevant(id, true)) cleanup()
+          (windowId) => {
+            if (isRelevant(windowId, true)) scheduleReconcile()
           },
         ],
         [
           ['tabs', 'onRemoved'],
-          (id) => {
-            if (relevant(id)) cleanup()
+          (tabId) => {
+            if (isRelevant(tabId)) scheduleReconcile()
           },
         ],
         [
           ['tabs', 'onUpdated'],
-          (id, change) => {
-            const info = object(change)
+          (tabId, changeInfo) => {
+            const info = asRecord(changeInfo)
             if (
               info &&
               (info.url !== undefined || info.status !== undefined) &&
-              relevant(id)
-            )
-              cleanup()
+              isRelevant(tabId)
+            ) {
+              scheduleReconcile()
+            }
           },
         ],
         [
           ['tabs', 'onAttached'],
-          (id) => {
-            if (relevant(id)) cleanup()
+          (tabId) => {
+            if (isRelevant(tabId)) scheduleReconcile()
           },
         ],
       ]
-      for (const [path, listener] of events) {
-        const add = nativeMethod(...path, 'addListener'),
-          remove = nativeMethod(...path, 'removeListener')
-        if (!add || !remove)
-          fail('UNSUPPORTED_OPERATION', `${path.join('.')} がありません`)
+
+      for (const [path, listener] of nativeListeners) {
+        const add = getNativeMethod(...path, 'addListener')
+        const remove = getNativeMethod(...path, 'removeListener')
+        if (!add || !remove) {
+          failPopout('UNSUPPORTED_OPERATION', `${path.join('.')} がありません`)
+        }
         add(listener)
-        stops.push(() => {
+        cleanups.push(() => {
           remove(listener)
         })
       }
+
       this.started = true
-      cleanup()
+      scheduleReconcile()
     } catch (cause) {
-      for (const stop of stops.reverse()) stop()
-      throw convert(cause)
+      for (const stop of cleanups.reverse()) stop()
+      throw convertPopoutError(cause)
     }
+
+    let stopActive = true
     return () => {
+      if (!stopActive) return
+      stopActive = false
       if (!this.started) return
       this.started = false
-      for (const stop of stops.reverse()) stop()
+      for (const stop of cleanups.reverse()) stop()
     }
   }
 }
-export const manager = new PopoutManager()
-export async function request(
+
+let sharedManager: PopoutManager | undefined
+
+export function currentPopoutManager(): PopoutManager {
+  return (sharedManager ??= new PopoutManager())
+}
+
+export async function requestPopout(
   operation: string,
-  value: unknown
-): Promise<Ready | undefined> {
-  const context = webextContext.get()
-  if (context.kind === 'background')
-    return await manager.request(operation, value)
-  const base = root()
-  const url = parseUrl(globalThis.location?.href)
-  if (!url || !isExtensionUrl(url, base) || !globalThis.document)
-    fail('ACCESS_DENIED', 'popout の管理は拡張機能のページでのみ使えます')
-  // A pending token page cannot yet be classified as popout. The native own
-  // extension URL proves eligibility to call this service, not popout ownership.
-  // Use the existing messaging transport with this narrow service-only context.
-  const env = new Environment()
-  env.context = {
-    get: () => ({ kind: 'extension-page', source: 'native' }),
-    resolve: async () => ({ kind: 'extension-page', source: 'native' }),
+  value: unknown,
+): Promise<ReadyPopoutRecord | undefined> {
+  if (getContext().kind === 'background') {
+    return await currentPopoutManager().handleRequest(operation, value)
   }
-  const response = object(
-    await new MessageHub(env).send(
-      RPC,
-      { operation, value },
-      { target: { context: 'background' } },
-      'send',
-      new Set(),
-      false,
-      true
-    )
-  )
-  if (response?.ok === true) return response.value as Ready | undefined
-  const error = object(response?.error)
-  if (
-    response?.ok !== false ||
-    !error ||
-    typeof error.code !== 'string' ||
-    typeof error.message !== 'string'
-  )
-    fail('NATIVE_ERROR', 'popout サービスの応答が不正です')
-  throw new WebextError(error.code as ErrorCode, 'popout', error.message, {
-    ...(error.cause === undefined ? {} : { cause: error.cause }),
-    ...(object(error.details) ? { details: object(error.details)! } : {}),
-  })
+  return await requestPopoutFromPage(operation, value)
 }

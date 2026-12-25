@@ -1,9 +1,12 @@
 # storage
 
-`webextStorage` は `storage.local` / `sync` / `session` を型付きで読み書きし、変更を監視します。バージョン付きのデータ移行もできます。
+`storage.local` / `sync` / `session` を型付きで読み書きし、変更を監視します。バージョン付きのデータ移行もできます。
 
 ```ts
-import { webextStorage } from '@midra/webext-utils/storage'
+import {
+  createStorage,
+  startStorageBackground,
+} from '@midra/webext-utils/storage'
 ```
 
 Manifest に `"permissions": ["storage"]` が必要です。
@@ -19,10 +22,11 @@ type Schema = {
   'settings.editor.fontSize': number
 }
 
-const storage = webextStorage<Schema>()
+const storage = createStorage<Schema>()
 
 await storage.set('settings.theme', 'dark')
 const theme = await storage.get('settings.theme') // 'light' | 'dark' | undefined
+const withDefault = await storage.get('settings.theme', 'light') // 'light' | 'dark'
 await storage.remove('settings.theme')
 ```
 
@@ -36,36 +40,43 @@ await settings.set('theme', 'dark') // 'settings.theme' に保存
 await settings.namespace('editor').set('fontSize', 16) // 'settings.editor.fontSize'
 
 const { theme, language } = await settings.getMany(['theme', 'language'])
+const resolved = await settings.getMany({ theme: 'light', language: 'ja' })
 await settings.setMany({ theme: 'light', language: 'ja' })
 ```
 
 ## API
 
-| API | 説明 |
-| --- | --- |
-| `webextStorage<S>(options?)` | クライアントを作る（ブラウザ API にはまだ触れない） |
-| `get(key)` / `getMany(keys)` | 読む。未保存は `undefined` |
-| `set(key, value)` / `setMany(values)` | 保存する。一括保存はすべての値を検査してから書き込む |
-| `remove(key)` / `removeMany(keys)` | 削除する。未保存でも成功 |
-| `namespace(prefix)` | プレフィックス配下のクライアント |
-| `watch(key, callback, options?)` | 1つのキーの変更を監視する |
-| `watchAll(keys, callback, options?)` | 複数のキーの変更を監視する |
-| `watchAll(callback, options?)` | namespace 内のすべての変更を監視する（値は `unknown`） |
-| `migrate(plan)` | データを移行する（[データの移行](#データの移行)） |
-| `exposeToPage(bridge, policy)` | MAIN world にキーを公開する（[MAIN world](main-world.md#storage-を公開する)） |
-| `webextStorage.startBackground(options?)` | Background で Content Script からの操作を受け付ける |
+| API                                   | 説明                                                                          |
+| ------------------------------------- | ----------------------------------------------------------------------------- |
+| `createStorage<S>(options?)`          | クライアントを作る（ブラウザ API にはまだ触れない）                           |
+| `get(key)` / `get(key, defaultValue)` | 読む。未保存は `undefined` または `defaultValue` のコピー                     |
+| `getMany(keys)` / `getMany(defaults)` | 複数の値を読む。オブジェクトでデフォルト値を渡すと未保存キーにコピーを補完    |
+| `set(key, value)` / `setMany(values)` | 保存する。一括保存はすべての値を検査してから書き込む                          |
+| `remove(key)` / `removeMany(keys)`    | 削除する。未保存でも成功                                                      |
+| `namespace(prefix)`                   | プレフィックス配下のクライアント                                              |
+| `watch(key, callback, options?)`      | 1 つのキーの変更を監視する（`{ oldValue, newValue }`）                        |
+| `watchMany(keys, callback, options?)` | 指定した複数のキーの変更を監視する（`{ key, oldValue, newValue }`）           |
+| `watchAll(callback, options?)`        | 現在の namespace 内のすべてのキーの変更を監視する（値は `unknown`）           |
+| `migrate(plan)`                       | データを移行する（[データの移行](#データの移行)）                             |
+| `exposeToPage(bridge, policy)`        | MAIN world にキーを公開する（[MAIN world](main-world.md#storage-を公開する)） |
+| `startStorageBackground(options?)`    | Background で Content Script からの操作を受け付ける                           |
 
 ### オプション
 
-| オプション | 既定値 | 説明 |
-| --- | --- | --- |
-| `area` | `'local'` | `'local'` / `'sync'` / `'session'` |
-| `validate` | なし | キーごとの validator（型ガード関数） |
-| `bridge` | なし | MAIN world で使う場合のブリッジ（[MAIN world](main-world.md)） |
+| オプション | 既定値    | 説明                                                           |
+| ---------- | --------- | -------------------------------------------------------------- |
+| `area`     | `'local'` | `'local'` / `'sync'` / `'session'`                             |
+| `validate` | なし      | キーごとの validator（型ガード関数）                           |
+| `bridge`   | なし      | MAIN world で使う場合のブリッジ（[MAIN world](main-world.md)） |
 
 ```ts
-const session = webextStorage<{ 'cache.token': string }>({ area: 'session' })
+const session = createStorage<{ 'cache.token': string }>({ area: 'session' })
 ```
+
+### デフォルト値の扱い
+
+- `get(key, defaultValue)` と `getMany(defaults)` は、キーが未保存のときだけデフォルト値の深いコピー（JSON クローン）を返します。オブジェクトの参照を共有しないため、返り値を変更してもデフォルト値オブジェクトは破壊されません。
+- 保存済みの値が validator に違反している場合は、デフォルト値で隠さず `VALIDATION_ERROR` を投げます。
 
 ## キーの規則
 
@@ -81,7 +92,7 @@ const session = webextStorage<{ 'cache.token': string }>({ area: 'session' })
 型はコンパイル時だけのものです。古いデータや他のコードが書いた値を確実に扱うには、`validate` に型ガード関数を指定します。キーは namespace を含む完全なキーです。
 
 ```ts
-const storage = webextStorage<Schema>({
+const storage = createStorage<Schema>({
   validate: {
     'settings.theme': (value): value is 'light' | 'dark' =>
       value === 'light' || value === 'dark',
@@ -101,7 +112,7 @@ const storage = webextStorage<Schema>({
 const subscription = storage.watch(
   'settings.theme',
   ({ oldValue, newValue }) => console.log(oldValue, '→', newValue),
-  { onError: (error) => console.error(error.code) }
+  { onError: (error) => console.error(error.code) },
 )
 await subscription.ready // 登録の完了を待つ（失敗時は reject）
 subscription() // 解除
@@ -110,31 +121,34 @@ subscription() // 解除
 - 登録時点の値では呼ばれません。現在の値は `get` で読んでください。
 - 同じ値の書き込み（変化なし）では通知しません。
 - 戻り値は関数として呼ぶと解除でき、`ready` で登録完了を待てます。
-- `onError` は登録・再登録の失敗を通知します。失敗した購読は停止するので、原因を解消してから再度 `watch` してください。
+- `onError` は登録・再登録の失敗を通知します。失敗した購読は停止するので、原因を解消してから再度監視してください。
 
-複数のキーをまとめて監視すると、`key` で値の型を絞り込めます。
+複数のキーをまとめて監視するには `watchMany` を使います。通知の `key` で値の型を絞り込めます。
 
 ```ts
-settings.watchAll(['theme', 'language'], (change) => {
-  if (change.key === 'theme') change.newValue // 'light' | 'dark' | undefined
+settings.watchMany(['theme', 'language'], (change) => {
+  if (change.key === 'theme')
+    change.newValue // 'light' | 'dark' | undefined
   else change.newValue // string | undefined
 })
 ```
 
-キーを省略した `watchAll(callback)` は namespace 内のすべての変更を受け取ります。スキーマ外のキーも届くため、値は `unknown` です。
+`watchAll(callback)` は現在の namespace 内のすべてのキーの変更を受け取ります。スキーマ外のキーも届くため、値は `unknown` です。
 
 ## Content Script から使う
 
-Content Script はストレージを Background 経由で操作します。Background で `startBackground()` を登録してください。
+Content Script はストレージを Background 経由で操作します。Background で `startStorageBackground()` を登録してください。
 
 ```ts
 // background.ts
-webextMessaging.startBackground()
-webextStorage.startBackground({
+import { startStorageBackground } from '@midra/webext-utils/storage'
+
+startStorageBackground({
   contentScriptAccess: { local: true, sync: true, session: false }, // 既定値
 })
 ```
 
+内部で必要なメッセージルーターが未起動の場合は自動的に確保されます。
 `session` 領域は既定で Content Script に公開しません。公開する場合は `session: true` を指定してください。
 Content Script 側のコードは拡張機能のページと同じです。
 
@@ -143,7 +157,7 @@ Content Script 側のコードは拡張機能のページと同じです。
 `migrate(plan)` は namespace ごとにバージョンを管理し、未適用のステップだけを順に実行します。Background か拡張機能のページで実行してください（Content Script・MAIN world では使えません）。
 
 ```ts
-const settings = webextStorage<Schema>().namespace('settings')
+const settings = createStorage<Schema>().namespace('settings')
 
 await settings.migrate({
   version: 2,
@@ -182,11 +196,13 @@ await settings.migrate({
 中断した端末の復旧時に、別の端末が同じ移行をすでに確定していた（同期されたバージョンが更新済み）場合は、その端末のジャーナルを適用せずに破棄し、同期されたデータを優先します。
 
 ```ts
-await webextStorage<Schema>({ area: 'sync' }).namespace('settings').migrate({
-  version: 1,
-  allowNonAtomicSync: true,
-  steps: { 1: (draft) => draft.set('theme', 'light') },
-})
+await createStorage<Schema>({ area: 'sync' })
+  .namespace('settings')
+  .migrate({
+    version: 1,
+    allowNonAtomicSync: true,
+    steps: { 1: (draft) => draft.set('theme', 'light') },
+  })
 ```
 
 ## 保証しないこと
@@ -197,14 +213,14 @@ await webextStorage<Schema>({ area: 'sync' }).namespace('settings').migrate({
 
 ## エラー
 
-| コード | 原因 |
-| --- | --- |
-| `INVALID_ARGUMENT` | 不正・予約されたキー、不正なオプション |
-| `SERIALIZATION_ERROR` | JSON 互換ではない値 |
-| `VALIDATION_ERROR` | validator が値を拒否した |
-| `QUOTA_EXCEEDED` | 容量の上限を超えた |
-| `PERMISSION_DENIED` | `storage` 権限がない |
-| `ACCESS_DENIED` | Content Script に公開していない領域 |
-| `ROUTER_UNAVAILABLE` | Content Script から使ったが Background の登録がない |
-| `UNSUPPORTED_OPERATION` | Web Locks がない環境 |
-| `MIGRATION_FAILED` / `SCHEMA_TOO_NEW` / `MIGRATION_CONFLICT` | 移行の失敗 |
+| コード                                                       | 原因                                                |
+| ------------------------------------------------------------ | --------------------------------------------------- |
+| `INVALID_ARGUMENT`                                           | 不正・予約されたキー、不正なオプション              |
+| `SERIALIZATION_ERROR`                                        | JSON 互換ではない値                                 |
+| `VALIDATION_ERROR`                                           | validator が値を拒否した                            |
+| `QUOTA_EXCEEDED`                                             | 容量の上限を超えた                                  |
+| `PERMISSION_DENIED`                                          | `storage` 権限がない                                |
+| `ACCESS_DENIED`                                              | Content Script に公開していない領域                 |
+| `ROUTER_UNAVAILABLE`                                         | Content Script から使ったが Background の登録がない |
+| `UNSUPPORTED_OPERATION`                                      | Web Locks がない環境                                |
+| `MIGRATION_FAILED` / `SCHEMA_TOO_NEW` / `MIGRATION_CONFLICT` | 移行の失敗                                          |

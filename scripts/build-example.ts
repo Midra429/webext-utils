@@ -7,21 +7,23 @@ for (const browser of ['chrome', 'firefox']) {
   await mkdir(outdir, { recursive: true })
   const result = await Bun.build({
     entrypoints: ['background', 'ui', 'isolated', 'main'].map((name) =>
-      join(root, `examples/${name}.ts`)
+      join(root, `examples/${name}.ts`),
     ),
     outdir,
     target: 'browser',
     format: 'iife',
   })
-  if (!result.success) throw Error(String(result.logs))
+  if (!result.success) {
+    throw Error(result.logs.map((log) => log.message).join('\n'))
+  }
   await copyFile(join(root, 'examples/ui.html'), join(outdir, 'ui.html'))
   await copyFile(
     join(root, `examples/manifest.${browser}.json`),
-    join(outdir, 'manifest.json')
+    join(outdir, 'manifest.json'),
   )
   const manifest = JSON.parse(
-    await readFile(join(outdir, 'manifest.json'), 'utf8')
-  )
+    await readFile(join(outdir, 'manifest.json'), 'utf8'),
+  ) as { manifest_version?: unknown }
   if (manifest.manifest_version !== 3) throw Error('Expected MV3 example')
   console.log(`Example: ${outdir}`)
 }

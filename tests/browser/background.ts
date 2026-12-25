@@ -1,5 +1,5 @@
-import { webextContext } from '../../src/context'
-import { nativeMethod } from '../../src/internal/browser'
+import { resolveContext } from '../../src/context'
+import { getNativeMethod as nativeMethod } from '../../src/internal/browser'
 import {
   POPOUT_KEY_PREFIX,
   POPOUT_PARAM,
@@ -17,7 +17,7 @@ const url = (page: string) => String(nativeMethod('runtime', 'getURL')?.(page))
 
 void (async () => {
   await storageReady
-  await report('background', () => webextContext.resolve(), 'background')
+  await report('background', () => resolveContext(), 'background')
   await nativeMethod('tabs', 'create')?.({ url: url('shared.html') })
   await nativeMethod('tabs', 'create')?.({ url: url('options.html') })
   await nativeMethod('tabs', 'create')?.({ url: `${testOrigin}/page` })
@@ -42,13 +42,13 @@ void (async () => {
   target.searchParams.set(POPOUT_PARAM, token)
   const created = await nativeMethod(
     'windows',
-    'create'
+    'create',
   )?.({ type: 'popup', url: target.href })
   const window = created as { id: number; tabs: { id: number }[] }
   await nativeMethod(
     'storage',
     'session',
-    'set'
+    'set',
   )?.({
     [key]: {
       ...record,

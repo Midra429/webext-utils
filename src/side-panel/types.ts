@@ -9,7 +9,7 @@ export interface SidePanelWindowOptions {
   /**
    * 対象のウィンドウ ID です。
    *
-   * `open` / `close` / `toggle` で指定する場合は、ユーザーが操作したウィンドウ
+   * `openSidePanel` / `closeSidePanel` / `toggleSidePanel` で指定する場合は、ユーザーが操作したウィンドウ
    * （例: `action.onClicked` の `tab.windowId`）を渡してください。
    * Firefox はユーザー操作中のウィンドウでしか開閉できないため、ライブラリは両ブラウザで
    * この前提のもとに同じ動作をします。
@@ -27,8 +27,7 @@ export interface SidePanelWindowOptions {
  * パネルの内容がアクティブなタブ・ウィンドウに応じて切り替わります。
  */
 export type SidePanelPageTarget =
-  | { windowId: number; tabId?: never }
-  | { tabId: number; windowId?: never }
+  { windowId: number; tabId?: never } | { tabId: number; windowId?: never }
 
 /** サイドパネルが開いた・閉じたときに通知される情報です。 */
 export interface SidePanelEvent {
@@ -41,7 +40,7 @@ export interface SidePanelEvent {
 /** {@link SidePanelEvent} を受け取るリスナーです。 */
 export type SidePanelListener = (event: SidePanelEvent) => void
 
-/** `webextSidePanel.startBackground()` のオプションです。 */
+/** `startSidePanelBackground()` のオプションです。 */
 export interface SidePanelBackgroundOptions {
   /**
    * `true` にすると、ツールバーの拡張機能アイコン（action）のクリックでサイドパネルを開閉します。

@@ -4,7 +4,7 @@ Chrome と Firefox の Manifest V3 拡張機能を、**同じコードで同じ�
 
 - **ブラウザ差をなくす**: Chrome の `sidePanel` と Firefox の `sidebarAction` のように API が異なる機能も、同じ関数・同じ引数・同じ結果で扱えます。
 - **型安全**: メッセージ名やストレージのキーから、送受信データ・保存値の型を推論します。
-- **依存なし**: 実行時の依存パッケージはありません。ESM のみ、Tree Shaking 対応です。
+- **依存なし・高効率 Tree Shaking**: 実行時の依存パッケージはありません。すべての API を関数単位で export しているため、使わない機能はバンドルから削られます。
 
 対象は desktop の Chrome 142 以降・Firefox 145 以降です。
 
@@ -18,61 +18,66 @@ npm install @midra/webext-utils
 
 ## 機能
 
-| import | 機能 | ガイド |
-| --- | --- | --- |
-| `@midra/webext-utils/messaging` | Background・Content Script・UI 間の型付きメッセージ | [messaging](docs/messaging.md) |
-| `@midra/webext-utils/storage` | 型付きストレージ、変更の監視、データの移行 | [storage](docs/storage.md) |
-| `@midra/webext-utils/side-panel` | サイドパネルの開閉・ページ設定・開閉通知 | [side-panel](docs/side-panel.md) |
-| `@midra/webext-utils/popout` | ポップアップやサイドパネルを独立ウィンドウで開く | [popout](docs/popout.md) |
-| `@midra/webext-utils/context` | 実行場所（Background・ポップアップなど）の判定 | [context](docs/context.md) |
+| import                           | 機能                                                | 主な API                                                                           | ガイド                           |
+| -------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------- | -------------------------------- |
+| `@midra/webext-utils/messaging`  | Background・Content Script・UI 間の型付きメッセージ | `createMessaging`, `targets`, `startMessagingBackground`                           | [messaging](docs/messaging.md)   |
+| `@midra/webext-utils/storage`    | 型付きストレージ、変更の監視、データの移行          | `createStorage`, `startStorageBackground`                                          | [storage](docs/storage.md)       |
+| `@midra/webext-utils/side-panel` | サイドパネルの開閉・ページ設定・開閉通知            | `openSidePanel`, `toggleSidePanel`, `setSidePanelPage`, `startSidePanelBackground` | [side-panel](docs/side-panel.md) |
+| `@midra/webext-utils/popout`     | ポップアップやサイドパネルを独立ウィンドウで開く    | `openPopout`, `getCurrentPopout`, `startPopoutBackground`                          | [popout](docs/popout.md)         |
+| `@midra/webext-utils/context`    | 実行場所（Background・ポップアップなど）の判定      | `getContext`, `resolveContext`, `registerContext`                                  | [context](docs/context.md)       |
 
-すべての機能は `@midra/webext-utils` からも import できます。
+すべての機能は `@midra/webext-utils` からも import できます。名前空間スタイルが好みの場合は `import * as sidePanel from '@midra/webext-utils/side-panel'` のように書けます。
 
 ## 使い方の例
 
 ```ts
 // background.ts
 import {
-  webextMessaging,
-  webextSidePanel,
-  webextStorage,
+  createMessaging,
+  startMessagingBackground,
+  startSidePanelBackground,
+  startStorageBackground,
 } from '@midra/webext-utils'
 
 // 最初の await より前に登録する（Background の起動ごとに必要）
-webextMessaging.startBackground()
-webextStorage.startBackground()
-webextSidePanel.startBackground({ openOnActionClick: true })
+startMessagingBackground()
+startStorageBackground()
+startSidePanelBackground({ openOnActionClick: true })
 
-const messaging = webextMessaging<{
-  'app:version': { data: void; response: string }
+const messaging = createMessaging<{
+  'app:version': () => string
 }>()
 messaging.on('app:version', () => '1.0.0')
 ```
 
 ```ts
 // popup.ts / panel.ts / content-script.ts
-import { webextMessaging, webextStorage } from '@midra/webext-utils'
+import { createMessaging, createStorage, targets } from '@midra/webext-utils'
 
-const messaging = webextMessaging<{
-  'app:version': { data: void; response: string }
+const messaging = createMessaging<{
+  'app:version': () => string
+  'page:title': () => string
 }>()
 const version = await messaging.send('app:version') // string
+const title = await messaging
+  .to(targets.contentScript(tabId))
+  .send('page:title')
 
-const settings = webextStorage<{
+const settings = createStorage<{
   'settings.theme': 'light' | 'dark'
 }>().namespace('settings')
 
 await settings.set('theme', 'dark')
-const theme = await settings.get('theme') // 'light' | 'dark' | undefined
+const theme = await settings.get('theme', 'light') // 'light' | 'dark'
 settings.watch('theme', ({ newValue }) => console.log(newValue))
 ```
 
 ```ts
 // ボタンのクリックでサイドパネルを開閉する（Chrome でも Firefox でも同じ）
-import { webextSidePanel } from '@midra/webext-utils/side-panel'
+import { toggleSidePanel } from '@midra/webext-utils/side-panel'
 
 button.addEventListener('click', () => {
-  webextSidePanel.toggle().catch(console.error)
+  toggleSidePanel().catch(console.error)
 })
 ```
 

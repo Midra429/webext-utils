@@ -1,11 +1,21 @@
-import { nativeMethod, object } from '../../src/internal/browser'
-import { webextMessaging } from '../../src/messaging'
-import { webextStorage } from '../../src/storage'
-import { JOURNAL, META } from '../../src/storage/utils'
+import {
+  asRecord as object,
+  getNativeMethod as nativeMethod,
+} from '../../src/internal/browser'
+import {
+  createMessaging,
+  startMessagingBackground,
+  targets,
+} from '../../src/messaging'
+import { createStorage } from '../../src/storage'
+import {
+  STORAGE_JOURNAL_KEY as JOURNAL,
+  STORAGE_META_KEY as META,
+} from '../../src/storage/keys'
 import { bridgeResult } from './bridge'
 
-const messaging = webextMessaging<{ where: { data: void; response: number } }>()
-webextMessaging.startBackground()
+const messaging = createMessaging<{ where: () => number }>()
+startMessagingBackground()
 let loaded!: () => void
 const ready = new Promise<void>((resolve) => {
   loaded = resolve
@@ -13,7 +23,7 @@ const ready = new Promise<void>((resolve) => {
 nativeMethod(
   'runtime',
   'onMessage',
-  'addListener'
+  'addListener',
 )?.((raw: unknown) => {
   if (object(raw)?.reviewReady) loaded()
 })
@@ -25,11 +35,11 @@ async function run(): Promise<void> {
     const window = object(
       await nativeMethod(
         'windows',
-        'create'
+        'create',
       )?.({
         url: nativeMethod('runtime', 'getURL')?.('review.html'),
         focused: false,
-      })
+      }),
     )
     await ready
     const tab = object(Array.isArray(window?.tabs) ? window.tabs[0] : undefined)
@@ -37,43 +47,39 @@ async function run(): Promise<void> {
       throw Error('Missing tab/window')
     await nativeMethod(
       'tabs',
-      'create'
+      'create',
     )?.({ windowId: window.id, url: 'about:blank' })
     check(
-      (await messaging.send('where', undefined, {
-        target: { context: 'extension-page', windowId: window.id },
-      })) === window.id
+      (await messaging
+        .to(targets.extensionPage({ windowId: window.id }))
+        .send('where')) === window.id,
     )
     const moved = object(
       await nativeMethod(
         'windows',
-        'create'
-      )?.({ tabId: tab.id, focused: false })
+        'create',
+      )?.({ tabId: tab.id, focused: false }),
     )
     if (typeof moved?.id !== 'number') throw Error('Missing moved window')
     let rejected = false
     try {
-      await messaging.send('where', undefined, {
-        target: { context: 'extension-page', windowId: window.id },
-      })
+      await messaging
+        .to(targets.extensionPage({ windowId: window.id }))
+        .send('where')
     } catch (error) {
       rejected = object(error)?.code === 'NO_RECEIVER'
     }
     check(rejected)
     check(
-      (await messaging.send('where', undefined, {
-        target: {
-          context: 'extension-page',
-          windowId: moved.id,
-          tabId: tab.id,
-        },
-      })) === moved.id
+      (await messaging
+        .to(targets.extensionPage({ windowId: moved.id, tabId: tab.id }))
+        .send('where')) === moved.id,
     )
     await nativeMethod('windows', 'remove')?.(window.id)
     await nativeMethod('windows', 'remove')?.(moved.id)
   })
   await bridgeResult('review:large-migration', async () => {
-    const store = webextStorage<{
+    const store = createStorage<{
       'review.large.a': string
       'review.large.b': string
       'review.large.c': string
@@ -94,14 +100,14 @@ async function run(): Promise<void> {
     check(
       (await store.get('a')) === 'x'.repeat(600000) &&
         (await store.get('b')) === undefined &&
-        (await store.get('c'))?.length === 600000
+        (await store.get('c'))?.length === 600000,
     )
     // Persist an interrupted journal larger than the wire bound, then let CRUD
     // recover it through actual native storage rather than a fake transport.
     await nativeMethod(
       'storage',
       'local',
-      'set'
+      'set',
     )?.({
       [JOURNAL]: {
         id: crypto.randomUUID(),
@@ -120,14 +126,14 @@ async function run(): Promise<void> {
     })
     check(
       (await store.get('a')) === 'r'.repeat(600000) &&
-        (await store.get('c')) === undefined
+        (await store.get('c')) === undefined,
     )
     const saved = object(
-      await nativeMethod('storage', 'local', 'get')?.([JOURNAL, META])
+      await nativeMethod('storage', 'local', 'get')?.([JOURNAL, META]),
     )
     check(
       saved?.[JOURNAL] === undefined &&
-        object(saved?.[META])?.['review.large'] === 3
+        object(saved?.[META])?.['review.large'] === 3,
     )
   })
 }

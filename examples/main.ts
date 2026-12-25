@@ -1,24 +1,26 @@
 import type { Messages, Schema } from './shared'
 
 import {
-  webextContext,
-  webextMessaging,
-  webextStorage,
+  createMessaging,
+  createStorage,
+  registerContext,
 } from '@midra/webext-utils'
 
-webextContext.register({ kind: 'content-script', world: 'MAIN' })
-const messaging = webextMessaging<Messages>({
+registerContext({ kind: 'content-script', world: 'MAIN' })
+
+const messaging = createMessaging<Messages>({
   bridge: { channel: 'example-public-v1' },
 })
-const settings = webextStorage<Schema>({
+const settings = createStorage<Schema>({
   bridge: { channel: 'example-public-v1' },
 })
+
 void (async () => {
   console.log(await messaging.send('settings:theme'))
-  const stop = settings.watchAll(
+  const stop = settings.watchMany(
     ['settings.theme'],
     (change) => console.log(change.newValue),
-    { onError: console.error }
+    { onError: console.error },
   )
   window.addEventListener('pagehide', stop, { once: true })
   await stop.ready

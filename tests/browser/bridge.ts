@@ -1,30 +1,32 @@
 import type { MessageTarget } from '../../src/messaging'
 
-import { webextMessaging } from '../../src/messaging'
-import { PAGE_PROTOCOL, eventName } from '../../src/messaging/page/wire'
+import { createMessaging, targets } from '../../src/messaging'
+import {
+  getPageEventName as eventName,
+  PAGE_PROTOCOL,
+} from '../../src/messaging/page/wire'
 import { testOrigin } from './report'
 
 type Messages = {
-  'bridge:view-ready': { data: void; response: void }
-  'bridge:await-view': { data: void; response: void }
-  'bridge:background': { data: number; response: number }
-  'bridge:view': { data: number; response: number }
-  'bridge:isolated': { data: number; response: number }
-  'bridge:title': { data: void; response: string }
-  'bridge:check': { data: void; response: void }
-  'bridge:denied': { data: void; response: void }
-  'bridge:configure': { data: number; response: void }
-  'fixture:tab-id': { data: void; response: number }
-  'bridge:isolated-checked': { data: void; response: void }
-  'bridge:shutdown': { data: void; response: void }
+  'bridge:view-ready': () => void
+  'bridge:await-view': () => void
+  'bridge:background': (data: number) => number
+  'bridge:view': (data: number) => number
+  'bridge:isolated': (data: number) => number
+  'bridge:title': () => string
+  'bridge:check': () => void
+  'bridge:denied': () => void
+  'bridge:configure': (data: number) => void
+  'fixture:tab-id': () => number
+  'bridge:isolated-checked': () => void
+  'bridge:shutdown': () => void
 }
 const channel = 'fixture-public'
 const number = (v: unknown): v is number => typeof v === 'number'
-const none = (v: unknown): v is void => v === undefined
 const string = (v: unknown): v is string => typeof v === 'string'
 export async function bridgeResult(
   name: string,
-  run: () => Promise<void>
+  run: () => Promise<void>,
 ): Promise<void> {
   try {
     await run()
@@ -43,7 +45,7 @@ function check(value: boolean): void {
   if (!value) throw Error('Bridge assertion failed')
 }
 export function bridgeBackground(): void {
-  const messaging = webextMessaging<Messages>()
+  const messaging = createMessaging<Messages>()
   let resolveView!: () => void
   const viewReady = new Promise<void>((resolve) => {
     resolveView = resolve
@@ -53,37 +55,38 @@ export function bridgeBackground(): void {
     resolveView()
   })
   messaging.on('bridge:await-view', () => viewReady)
-  messaging.on('fixture:tab-id', (_, sender) => sender.tabId!)
+  messaging.on('fixture:tab-id', (_, sender) => {
+    if (sender.tabId === undefined) throw Error('Missing sender tabId')
+    return sender.tabId
+  })
   messaging.on('bridge:background', (value, sender) => {
     check(
       sender.trust === 'page' &&
         typeof sender.tabId === 'number' &&
-        sender.frameId === 0
+        sender.frameId === 0,
     )
     return value
   })
   messaging.on('bridge:check', async (_, sender) => {
     check(sender.trust === 'page')
+    if (sender.tabId === undefined) throw Error('Missing sender tabId')
     const target: MessageTarget = {
       context: 'content-script',
       world: 'MAIN',
-      tabId: sender.tabId!,
+      tabId: sender.tabId,
       frameId: sender.frameId ?? 0,
       ...(sender.documentId ? { documentId: sender.documentId } : {}),
     }
     await bridgeResult('bridge:background-main', async () => {
-      check(
-        (await messaging.send('bridge:title', undefined, { target })) ===
-          'main-ok'
-      )
+      check((await messaging.to(target).send('bridge:title')) === 'main-ok')
     })
-    await messaging.notify('bridge:configure', sender.tabId!, {
-      target: { context: 'extension-page' },
-    })
+    await messaging
+      .to(targets.extensionPage())
+      .notify('bridge:configure', sender.tabId)
   })
 }
 export async function bridgeView(): Promise<void> {
-  const messaging = webextMessaging<Messages>()
+  const messaging = createMessaging<Messages>()
   messaging.on('bridge:view', (value, sender) => {
     check(sender.trust === 'page')
     return value
@@ -91,9 +94,9 @@ export async function bridgeView(): Promise<void> {
   messaging.on('bridge:configure', async (tabId) => {
     await bridgeResult('bridge:view-main', async () => {
       check(
-        (await messaging.send('bridge:title', undefined, {
-          target: { context: 'content-script', world: 'MAIN', tabId },
-        })) === 'main-ok'
+        (await messaging
+          .to(targets.contentScript(tabId, { world: 'MAIN' }))
+          .send('bridge:title')) === 'main-ok',
       )
     })
   })
@@ -101,7 +104,7 @@ export async function bridgeView(): Promise<void> {
   await messaging.notify('bridge:view-ready')
 }
 export async function bridgeIsolated(): Promise<void> {
-  const messaging = webextMessaging<Messages>()
+  const messaging = createMessaging<Messages>()
   messaging.on('bridge:isolated', (value, sender) => {
     check(sender.trust === 'page')
     return value
@@ -117,47 +120,22 @@ export async function bridgeIsolated(): Promise<void> {
     channel,
     allowedOrigins: [testOrigin],
     fromPage: {
-      'bridge:background': from({ context: 'background' }),
-      'bridge:view': from({ context: 'extension-page' }),
-      'bridge:isolated': from({
-        context: 'content-script',
-        tabId,
-        world: 'ISOLATED',
-        frameId: 0,
-      }),
-      'bridge:await-view': {
-        target: { context: 'background' },
-        validateData: none,
-        validateResponse: none,
-      },
-      'bridge:check': {
-        target: { context: 'background' },
-        validateData: none,
-        validateResponse: none,
-      },
+      'bridge:background': from(targets.background()),
+      'bridge:view': from(targets.extensionPage()),
+      'bridge:isolated': from(
+        targets.contentScript(tabId, { world: 'ISOLATED', frameId: 0 }),
+      ),
+      'bridge:await-view': { target: targets.background() },
+      'bridge:check': { target: targets.background() },
       'bridge:isolated-checked': {
-        target: {
-          context: 'content-script',
-          tabId,
-          world: 'ISOLATED',
-          frameId: 0,
-        },
-        validateData: none,
-        validateResponse: none,
+        target: targets.contentScript(tabId, { world: 'ISOLATED', frameId: 0 }),
       },
       'bridge:shutdown': {
-        target: {
-          context: 'content-script',
-          tabId,
-          world: 'ISOLATED',
-          frameId: 0,
-        },
-        validateData: none,
-        validateResponse: none,
+        target: targets.contentScript(tabId, { world: 'ISOLATED', frameId: 0 }),
       },
     },
     toPage: {
-      'bridge:title': { validateData: none, validateResponse: string },
+      'bridge:title': { validateResponse: string },
     },
   })
   let finish!: () => void, checked!: () => void
@@ -175,10 +153,9 @@ export async function bridgeIsolated(): Promise<void> {
     // MAIN announces readiness by initiating the allowed check; registration is
     // observed by bounded NO_RECEIVER retries in this fixture only.
     for (let attempt = 0; attempt < 100; attempt++) {
-      const delivery = await messaging.send('bridge:title', undefined, {
-        target: { context: 'content-script', world: 'MAIN', tabId },
-        ignoreMissing: true,
-      })
+      const delivery = await messaging
+        .to(targets.contentScript(tabId, { world: 'MAIN' }))
+        .trySend('bridge:title')
       if (delivery.delivered) {
         check(delivery.value === 'main-ok')
         return
@@ -191,10 +168,9 @@ export async function bridgeIsolated(): Promise<void> {
   await bridgeResult('bridge:cleanup', async () => {
     await finished
     for (let attempt = 0; attempt < 100; attempt++) {
-      const result = await messaging.send('bridge:title', undefined, {
-        target: { context: 'content-script', world: 'MAIN', tabId },
-        ignoreMissing: true,
-      })
+      const result = await messaging
+        .to(targets.contentScript(tabId, { world: 'MAIN' }))
+        .trySend('bridge:title')
       if (!result.delivered) {
         bridge.dispose()
         return
@@ -209,12 +185,17 @@ export async function bridgeMain(): Promise<void> {
   document.addEventListener(
     eventName(channel, true),
     (event) => {
-      const value = JSON.parse((event as CustomEvent<string>).detail)
-      if (value.type === 'hello') session = value.session
+      const value = JSON.parse((event as CustomEvent<string>).detail) as {
+        type?: unknown
+        session?: unknown
+      }
+      if (value.type === 'hello' && typeof value.session === 'string') {
+        session = value.session
+      }
     },
-    { once: true }
+    { once: true },
   )
-  const messaging = webextMessaging<Messages>({ bridge: { channel } })
+  const messaging = createMessaging<Messages>({ bridge: { channel } })
   messaging.on('bridge:title', () => 'main-ok')
   await bridgeResult('bridge:main-background', async () => {
     await messaging.ready()
@@ -230,10 +211,7 @@ export async function bridgeMain(): Promise<void> {
   await bridgeResult('bridge:policy', async () => {
     for (const send of [
       () => messaging.notify('bridge:denied'),
-      () =>
-        messaging.send('bridge:background', 1, {
-          target: { context: 'popup' },
-        }),
+      () => messaging.to(targets.popup()).send('bridge:background', 1),
     ]) {
       let denied = false
       try {
@@ -253,11 +231,15 @@ export async function bridgeMain(): Promise<void> {
         reject(Error('Forgery rejection timed out'))
       }, 1000)
       function receive(event: Event) {
-        const value = JSON.parse((event as CustomEvent<string>).detail)
+        const value = JSON.parse((event as CustomEvent<string>).detail) as {
+          id?: unknown
+          ok?: unknown
+          error?: { code?: unknown }
+        }
         if (value.id !== id) return
         clearTimeout(timer)
         document.removeEventListener(eventName(channel, false), receive)
-        if (value.ok === false && value.error.code === 'ACCESS_DENIED')
+        if (value.ok === false && value.error?.code === 'ACCESS_DENIED')
           resolve()
         else reject(Error('Forged sender was accepted'))
       }
@@ -276,7 +258,7 @@ export async function bridgeMain(): Promise<void> {
             data: 1,
             sender: { id: 'forged', tabId: 123, trust: 'extension' },
           }),
-        })
+        }),
       )
     })
     await forged

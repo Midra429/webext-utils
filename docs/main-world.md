@@ -14,45 +14,49 @@ MAIN world は Web ページと同じ信頼度です。ページ上の他のス�
 
 ```ts
 // isolated.ts
-import { webextMessaging } from '@midra/webext-utils/messaging'
+import { createMessaging, targets } from '@midra/webext-utils/messaging'
 
 type PublicMessages = {
-  'page:title': { data: void; response: string }
-  'ui:changed': { data: { theme: 'light' | 'dark' }; response: void }
+  'page:title': () => string
+  'ui:changed': (data: { theme: 'light' | 'dark' }) => void
 }
 
-const messaging = webextMessaging<PublicMessages>()
+const messaging = createMessaging<PublicMessages>()
 const bridge = messaging.installPageBridge({
   channel: 'my-extension-v1',
   allowedOrigins: ['https://example.com'],
   // MAIN world から送信できるメッセージ（宛先は固定）
   fromPage: {
     'ui:changed': {
-      target: { context: 'background' },
+      target: targets.background(),
       validateData: (v): v is { theme: 'light' | 'dark' } =>
-        typeof v === 'object' && v !== null && 'theme' in v &&
+        typeof v === 'object' &&
+        v !== null &&
+        'theme' in v &&
         (v.theme === 'light' || v.theme === 'dark'),
-      validateResponse: (v): v is void => v === undefined,
     },
   },
   // MAIN world で受信できるメッセージ
   toPage: {
     'page:title': {
-      validateData: (v): v is void => v === undefined,
       validateResponse: (v): v is string => typeof v === 'string',
     },
   },
 })
 ```
 
-| オプション | 説明 |
-| --- | --- |
-| `channel` | 通信の識別子。MAIN world 側と同じ値にします（秘密情報ではありません） |
-| `allowedOrigins` | ブリッジを有効にするページのオリジン（HTTP(S) のみ） |
-| `fromPage` | MAIN world から送れるメッセージ。宛先 `target` と validator が必須 |
-| `toPage` | MAIN world で受信できるメッセージ。validator が必須 |
+| オプション       | 説明                                                                  |
+| ---------------- | --------------------------------------------------------------------- |
+| `channel`        | 通信の識別子。MAIN world 側と同じ値にします（秘密情報ではありません） |
+| `allowedOrigins` | ブリッジを有効にするページのオリジン（HTTP(S) のみ）                  |
+| `fromPage`       | MAIN world から送れるメッセージ（省略可）。宛先 `target` は必須       |
+| `toPage`         | MAIN world で受信できるメッセージ（省略可）                           |
 
-validator は型ガード関数です。`false` を返すか例外を投げると `VALIDATION_ERROR` になります。データがない場合（`void`）も `undefined` を検査してください。
+validator の省略規則：
+
+- 引数なしのメッセージ `() => R` では `validateData` を省略できます（既定で `undefined` のみを許可し、データ付き送信を拒否します）。`(data?: T) => R` のように任意の引数がある場合は省略できません。
+- 戻り値が `void` のメッセージでは `validateResponse` を省略できます（応答値を破棄して `undefined` を返すため、誤って値が返されても漏洩しません）。
+- それ以外のメッセージでは、型ガード関数 `validateData` / `validateResponse` が必須です。`false` を返すか例外を投げると `VALIDATION_ERROR` になります。
 
 ブリッジはページの破棄・BFCache を自動で処理します。不要になったら `bridge.dispose()`（または `messaging.dispose()`）で撤去します。
 
@@ -60,28 +64,27 @@ validator は型ガード関数です。`false` を返すか例外を投げる�
 
 ```ts
 // main.ts（"world": "MAIN" の Content Script）
-import { webextContext } from '@midra/webext-utils/context'
-import { webextMessaging } from '@midra/webext-utils/messaging'
+import { registerContext } from '@midra/webext-utils/context'
+import { createMessaging } from '@midra/webext-utils/messaging'
 
-webextContext.register({ kind: 'content-script', world: 'MAIN' })
+registerContext({ kind: 'content-script', world: 'MAIN' })
 
-const messaging = webextMessaging<PublicMessages>({
+const messaging = createMessaging<PublicMessages>({
   bridge: { channel: 'my-extension-v1' },
 })
 
-messaging.on('page:title', () => document.title)
-await messaging.ready()
+await messaging.on('page:title', () => document.title).ready
 await messaging.notify('ui:changed', { theme: 'dark' })
 ```
 
-MAIN world は自動判定できないため、`webextContext.register()` で宣言してください。
+MAIN world は自動判定できないため、`registerContext()` で宣言してください。
 
 Background や UI から MAIN world のハンドラーに送るには、`world: 'MAIN'` を指定します。
 
 ```ts
-await messaging.send('page:title', undefined, {
-  target: { context: 'content-script', tabId, world: 'MAIN' },
-})
+await messaging
+  .to(targets.contentScript(tabId, { world: 'MAIN' }))
+  .send('page:title')
 ```
 
 ## storage を公開する
@@ -90,9 +93,9 @@ ISOLATED world でキーごとに読み込み・書き込み・監視を許可�
 
 ```ts
 // isolated.ts
-import { webextStorage } from '@midra/webext-utils/storage'
+import { createStorage } from '@midra/webext-utils/storage'
 
-const settings = webextStorage<Schema>().namespace('settings')
+const settings = createStorage<Schema>().namespace('settings')
 const stopExpose = settings.exposeToPage(bridge, {
   read: ['theme', 'language'],
   write: ['theme'],
@@ -106,7 +109,9 @@ const stopExpose = settings.exposeToPage(bridge, {
 
 ```ts
 // main.ts
-const publicStorage = webextStorage<{
+import { createStorage } from '@midra/webext-utils/storage'
+
+const publicStorage = createStorage<{
   'settings.theme': 'light' | 'dark'
   'settings.language': string
 }>({ bridge: { channel: 'my-extension-v1' } })
@@ -115,7 +120,7 @@ await publicStorage.set('settings.theme', 'dark')
 publicStorage.watch('settings.theme', ({ newValue }) => console.log(newValue))
 ```
 
-- `write` は保存と削除を許可します。一括操作に未許可のキーが1つでもあれば、全体を拒否します。
+- `write` は保存と削除を許可します。一括操作に未許可のキーが 1 つでもあれば、全体を拒否します。
 - MAIN world から `migrate` はできません。
 - BFCache から復帰したときは購読を再登録し、最新値との差分を通知します。
 
@@ -123,7 +128,7 @@ publicStorage.watch('settings.theme', ({ newValue }) => console.log(newValue))
 
 ブリッジには要求の数やサイズに関する独自の上限はありません。ページ上の任意のスクリプトが要求を送れることを前提に、次の方法で拡張機能を守ります。
 
-- Background に届くページ由来の処理（`fromPage` の送信、storage の操作、受信ハンドラーの登録）は、同じ document の要求を順番に1件ずつ実行します。チャネルが複数あっても同じ順番待ちを使います。大量に送られても、全タブで共有する Background に同時に届くのは1つの document（フレーム）につき1件だけで、待ち行列はそのページのプロセスに溜まります。
+- Background に届くページ由来の処理（`fromPage` の送信、storage の操作、受信ハンドラーの登録）は、同じ document の要求を順番に 1 件ずつ実行します。チャネルが複数あっても同じ順番待ちを使います。大量に送られても、全タブで共有する Background に同時に届くのは 1 つの document（フレーム）につき 1 件だけで、待ち行列はそのページのプロセスに溜まります。
 - `timeoutMs`（既定 10 秒）の期限には順番を待つ時間も含まれ、待つ間に期限を過ぎた要求は Background に送らずに `TIMEOUT` で終わります。
 - Background に届くデータは拡張機能の通信全体と共通の形式に従い、JSON 互換・深さ 64・UTF-8 で 1 MiB までです。これを超える値は `SERIALIZATION_ERROR` です。ブリッジ内で受信したデータの解析・検査は、入れ子がどれだけ深くても処理できる方法で行います。
 

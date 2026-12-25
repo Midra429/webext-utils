@@ -6,87 +6,106 @@ import type {
   StorageArea,
 } from './types'
 
-import { object } from '../internal/browser'
-import { WebextError, classifyNativeError } from '../internal/errors'
-import { Environment } from '../messaging/environment'
+import { asRecord } from '../internal/browser'
+import { classifyNativeError, WebextError } from '../internal/errors'
+import { cloneJsonValue, deepEqual } from '../internal/json'
+import { BrowserEnvironment } from '../messaging/environment'
 import {
-  JOURNAL,
-  META,
-  SYNC_JOURNAL,
-  clone,
-  equal,
-  fail,
-  join,
-  key,
-  segments,
-  within,
-} from './utils'
+  assertStorageKey,
+  assertStorageSegments,
+  createStorageError,
+  isWithinNamespace,
+  joinStorageKey,
+  STORAGE_JOURNAL_KEY,
+  STORAGE_META_KEY,
+  STORAGE_SYNC_JOURNAL_KEY,
+} from './keys'
 
-type Versions = Record<string, number>
-type Entry = { key: string; before?: JsonValue; after?: JsonValue }
-type Journal = {
+type VersionMap = Record<string, number>
+
+interface JournalEntry {
+  key: string
+  before?: JsonValue
+  after?: JsonValue
+}
+
+interface MigrationJournal {
   id: string
   prefix: string
   from: number
   to: number
-  entries: Entry[]
+  entries: JournalEntry[]
 }
+
 export class StorageEngine {
-  private migrating = new Set<StorageArea>()
+  private migratingAreas = new Set<StorageArea>()
+
   constructor(
-    readonly env = new Environment(),
+    readonly env = new BrowserEnvironment(),
     readonly locks: () => LockManager | undefined = () =>
-      globalThis.navigator?.locks
+      globalThis.navigator?.locks,
   ) {}
+
   async call(
     area: StorageArea,
     method: string,
     ...args: unknown[]
   ): Promise<unknown> {
     const fn = this.env.method('storage', area, method)
-    if (!fn)
-      throw fail(
+    if (!fn) {
+      throw createStorageError(
         area === 'session' ? 'UNSUPPORTED_OPERATION' : 'PERMISSION_DENIED',
-        `storage.${area}.${method} を使えません`
+        `storage.${area}.${method} を使えません`,
       )
+    }
     try {
       return await fn(...args)
     } catch (cause) {
       if (cause instanceof WebextError) throw cause
-      throw fail(
+      throw createStorageError(
         classifyNativeError(cause),
         `storage.${area}.${method} が失敗しました`,
-        cause
+        cause,
       )
     }
   }
+
   async read(
     area: StorageArea,
-    names: string[] | null
+    names: string[] | null,
   ): Promise<Record<string, unknown>> {
-    const value = object(await this.call(area, 'get', names))
-    if (!value)
-      throw fail('NATIVE_ERROR', 'ブラウザのストレージの応答が不正です')
+    const value = asRecord(await this.call(area, 'get', names))
+    if (!value) {
+      throw createStorageError(
+        'NATIVE_ERROR',
+        'ブラウザのストレージの応答が不正です',
+      )
+    }
     // Native storage returns ordinary objects; absent keys must not resolve to
     // Object.prototype members such as toString or valueOf.
-    return Object.assign(Object.create(null), value)
+    return Object.assign(Object.create(null) as Record<string, unknown>, value)
   }
+
   async locked<T>(
     area: StorageArea,
     task: () => Promise<T>,
-    external = false
+    allowReentry = false,
   ): Promise<T> {
-    if (!external && this.migrating.has(area))
-      throw fail(
+    if (!allowReentry && this.migratingAreas.has(area)) {
+      throw createStorageError(
         'MIGRATION_FAILED',
-        '移行ステップの中から公開 API でストレージを操作することはできません'
+        '移行ステップの中から公開 API でストレージを操作することはできません',
       )
+    }
+
     const locks = this.locks()
-    if (!locks || typeof locks.request !== 'function')
-      throw fail(
+    if (!locks || typeof locks.request !== 'function') {
+      throw createStorageError(
         'UNSUPPORTED_OPERATION',
-        'ストレージの排他制御には Web Locks が必要です'
+        'ストレージの排他制御には Web Locks が必要です',
       )
+    }
+
     let entered = false
     try {
       return await locks.request(
@@ -95,313 +114,421 @@ export class StorageEngine {
           entered = true
           await this.recover(area)
           return await task()
-        }
+        },
       )
     } catch (cause) {
       if (cause instanceof WebextError) throw cause
-      throw fail(
+      throw createStorageError(
         entered ? 'NATIVE_ERROR' : 'UNSUPPORTED_OPERATION',
         'ストレージの Web Locks による排他制御に失敗しました',
-        cause
+        cause,
       )
     }
   }
 
-  private async versions(area: StorageArea): Promise<Versions> {
-    const raw = (await this.read(area, [META]))[META]
-    if (raw === undefined) return Object.create(null) as Versions
-    const v = object(raw)
+  private async readVersions(area: StorageArea): Promise<VersionMap> {
+    const raw = (await this.read(area, [STORAGE_META_KEY]))[STORAGE_META_KEY]
+    if (raw === undefined) return Object.create(null) as VersionMap
+    const record = asRecord(raw)
     if (
-      !v ||
-      Object.entries(v).some(
-        ([p, n]) =>
-          (p !== '' &&
+      !record ||
+      Object.entries(record).some(
+        ([prefix, version]) =>
+          (prefix !== '' &&
             (() => {
               try {
-                segments(p)
+                assertStorageSegments(prefix)
                 return false
               } catch {
                 return true
               }
             })()) ||
-          !Number.isSafeInteger(n) ||
-          (n as number) < 0
+          !Number.isSafeInteger(version) ||
+          (version as number) < 0,
       )
-    )
-      throw fail('MIGRATION_CONFLICT', 'ストレージのバージョン情報が不正です')
-    return Object.assign(Object.create(null), v) as Versions
+    ) {
+      throw createStorageError(
+        'MIGRATION_CONFLICT',
+        'ストレージのバージョン情報が不正です',
+      )
+    }
+    return Object.assign(Object.create(null), record) as VersionMap
   }
-  private journalLocation(area: StorageArea): [StorageArea, string] {
-    return area === 'sync' ? ['local', SYNC_JOURNAL] : [area, JOURNAL]
+
+  private getJournalLocation(area: StorageArea): [StorageArea, string] {
+    return area === 'sync'
+      ? ['local', STORAGE_SYNC_JOURNAL_KEY]
+      : [area, STORAGE_JOURNAL_KEY]
   }
+
   private async recover(area: StorageArea): Promise<void> {
-    const [journalArea, journalKey] = this.journalLocation(area)
+    const [journalArea, journalKey] = this.getJournalLocation(area)
     const raw = (await this.read(journalArea, [journalKey]))[journalKey]
     if (raw === undefined) return
-    const j = object(raw)
+
+    const record = asRecord(raw)
     if (
-      !j ||
-      typeof j.id !== 'string' ||
-      typeof j.prefix !== 'string' ||
-      !Number.isSafeInteger(j.from) ||
-      !Number.isSafeInteger(j.to) ||
-      (j.from as number) < 0 ||
-      (j.to as number) <= (j.from as number) ||
-      !Array.isArray(j.entries)
-    )
-      throw fail('MIGRATION_CONFLICT', 'ストレージの移行ジャーナルが不正です')
-    const journal = j as unknown as Journal
-    if (journal.prefix) segments(journal.prefix)
-    const seen = new Set<string>()
-    for (const e of journal.entries) {
-      if (!object(e))
-        throw fail('MIGRATION_CONFLICT', 'ジャーナルの項目が不正です')
-      key(e.key)
-      if (!within(e.key, journal.prefix) || seen.has(e.key))
-        throw fail(
-          'MIGRATION_CONFLICT',
-          'ジャーナルに移行対象の namespace 外のキーがあります'
-        )
-      seen.add(e.key)
-      if (Object.hasOwn(e, 'before')) clone(e.before)
-      if (Object.hasOwn(e, 'after')) clone(e.after)
-    }
-    const versions = await this.versions(area)
-    const version = versions[journal.prefix] ?? 0
-    if (version !== journal.from && version !== journal.to)
-      throw fail(
+      !record ||
+      typeof record.id !== 'string' ||
+      typeof record.prefix !== 'string' ||
+      !Number.isSafeInteger(record.from) ||
+      !Number.isSafeInteger(record.to) ||
+      (record.from as number) < 0 ||
+      (record.to as number) <= (record.from as number) ||
+      !Array.isArray(record.entries)
+    ) {
+      throw createStorageError(
         'MIGRATION_CONFLICT',
-        '移行中にバージョンが外部から変更されました'
+        'ストレージの移行ジャーナルが不正です',
       )
+    }
+
+    const journal = record as unknown as MigrationJournal
+    if (journal.prefix) assertStorageSegments(journal.prefix)
+
+    const seenKeys = new Set<string>()
+    for (const entry of journal.entries) {
+      if (!asRecord(entry)) {
+        throw createStorageError(
+          'MIGRATION_CONFLICT',
+          'ジャーナルの項目が不正です',
+        )
+      }
+      assertStorageKey(entry.key)
+      if (
+        !isWithinNamespace(entry.key, journal.prefix) ||
+        seenKeys.has(entry.key)
+      ) {
+        throw createStorageError(
+          'MIGRATION_CONFLICT',
+          'ジャーナルに移行対象の namespace 外のキーがあります',
+        )
+      }
+      seenKeys.add(entry.key)
+      if (Object.hasOwn(entry, 'before')) cloneJsonValue(entry.before)
+      if (Object.hasOwn(entry, 'after')) cloneJsonValue(entry.after)
+    }
+
+    const versions = await this.readVersions(area)
+    const currentVersion = versions[journal.prefix] ?? 0
+    if (currentVersion !== journal.from && currentVersion !== journal.to) {
+      throw createStorageError(
+        'MIGRATION_CONFLICT',
+        '移行中にバージョンが外部から変更されました',
+      )
+    }
+
     // The version is committed only after the data was verified, so a leftover
     // journal has no role left. Later changes are ordinary data: keep them.
-    if (version === journal.from) {
-      const current = await this.read(area, [...seen])
-      for (const e of journal.entries) {
-        if (!equal(current[e.key], e.after) && !equal(current[e.key], e.before))
-          throw fail(
+    if (currentVersion === journal.from) {
+      const currentValues = await this.read(area, [...seenKeys])
+      for (const entry of journal.entries) {
+        if (
+          !deepEqual(currentValues[entry.key], entry.after) &&
+          !deepEqual(currentValues[entry.key], entry.before)
+        ) {
+          throw createStorageError(
             'MIGRATION_CONFLICT',
-            `移行中にデータが外部から変更されました: ${e.key}`
+            `移行中にデータが外部から変更されました: ${entry.key}`,
           )
+        }
       }
-      const values = Object.fromEntries(
+
+      const valuesToSet = Object.fromEntries(
         journal.entries
-          .filter((e) => Object.hasOwn(e, 'after'))
-          .map((e) => [e.key, e.after])
+          .filter((entry) => Object.hasOwn(entry, 'after'))
+          .map((entry) => [entry.key, entry.after]),
       )
-      const removed = journal.entries
-        .filter((e) => !Object.hasOwn(e, 'after'))
-        .map((e) => e.key)
-      if (Object.keys(values).length) await this.call(area, 'set', values)
-      if (removed.length) await this.call(area, 'remove', removed)
-      const verify = await this.read(area, [...seen])
-      if (journal.entries.some((e) => !equal(verify[e.key], e.after)))
-        throw fail(
-          'MIGRATION_CONFLICT',
-          '移行後に読み戻した値が書き込んだ値と一致しません'
+      const keysToRemove = journal.entries
+        .filter((entry) => !Object.hasOwn(entry, 'after'))
+        .map((entry) => entry.key)
+
+      if (Object.keys(valuesToSet).length > 0) {
+        await this.call(area, 'set', valuesToSet)
+      }
+      if (keysToRemove.length > 0) {
+        await this.call(area, 'remove', keysToRemove)
+      }
+
+      const verified = await this.read(area, [...seenKeys])
+      if (
+        journal.entries.some(
+          (entry) => !deepEqual(verified[entry.key], entry.after),
         )
+      ) {
+        throw createStorageError(
+          'MIGRATION_CONFLICT',
+          '移行後に読み戻した値が書き込んだ値と一致しません',
+        )
+      }
+
       // Sync and direct native writers do not participate in our lock. Re-read
       // metadata before committing so an observed remote version is never lost.
-      const finalVersions = await this.versions(area)
+      const finalVersions = await this.readVersions(area)
       const finalVersion = finalVersions[journal.prefix] ?? 0
-      if (finalVersion !== journal.from && finalVersion !== journal.to)
-        throw fail(
+      if (finalVersion !== journal.from && finalVersion !== journal.to) {
+        throw createStorageError(
           'MIGRATION_CONFLICT',
-          '移行を確定する前にバージョンが変更されました'
+          '移行を確定する前にバージョンが変更されました',
         )
+      }
       finalVersions[journal.prefix] = journal.to
-      await this.call(area, 'set', { [META]: finalVersions })
+      await this.call(area, 'set', { [STORAGE_META_KEY]: finalVersions })
     }
+
     await this.call(journalArea, 'remove', journalKey)
   }
+
   async migrate(
     area: StorageArea,
     prefix: string,
-    plan: MigrationPlan
+    plan: MigrationPlan,
   ): Promise<MigrationResult> {
     if (
       !plan ||
       !Number.isSafeInteger(plan.version) ||
       plan.version < 0 ||
-      !object(plan.steps)
-    )
-      throw fail('INVALID_ARGUMENT', '移行計画が不正です')
-    if (area === 'sync' && plan.allowNonAtomicSync !== true)
-      throw fail(
+      !asRecord(plan.steps)
+    ) {
+      throw createStorageError('INVALID_ARGUMENT', '移行計画が不正です')
+    }
+    if (area === 'sync' && plan.allowNonAtomicSync !== true) {
+      throw createStorageError(
         'UNSUPPORTED_OPERATION',
-        'sync 領域の移行には allowNonAtomicSync: true が必要です'
+        'sync 領域の移行には allowNonAtomicSync: true が必要です',
       )
-    const steps = { ...plan.steps },
-      target = plan.version
+    }
+
+    const steps = { ...plan.steps }
+    const targetVersion = plan.version
+
     return await this.locked(area, async () => {
-      const versions = await this.versions(area)
-      for (const registered of Object.keys(versions))
+      const versions = await this.readVersions(area)
+      for (const registeredPrefix of Object.keys(versions)) {
         if (
-          registered !== prefix &&
-          (!registered ||
+          registeredPrefix !== prefix &&
+          (!registeredPrefix ||
             !prefix ||
-            within(registered, prefix) ||
-            within(prefix, registered))
-        )
-          throw fail('INVALID_ARGUMENT', '移行の namespace が重複しています')
-      const from = versions[prefix] ?? 0
-      if (from > target)
-        throw fail(
-          'SCHEMA_TOO_NEW',
-          '保存済みのスキーマがこの移行計画より新しいバージョンです'
-        )
-      for (let n = from + 1; n <= target; n++)
-        if (typeof steps[n] !== 'function')
-          throw fail('INVALID_ARGUMENT', `移行ステップ ${n} がありません`)
-      if (from === target)
-        return { fromVersion: from, toVersion: target, applied: [] }
-      const snapshot = await this.read(area, null)
-      const original: Record<string, unknown> = Object.create(null)
-      // The JSON bound applies to a value, never to an entire native area.
-      const draft: Record<string, JsonValue> = Object.create(null)
-      for (const [k, v] of Object.entries(snapshot)) {
-        if (k.startsWith('__webext_utils') || !within(k, prefix)) continue
-        original[k] = v
-        draft[k] = clone(v) as JsonValue
-      }
-      const full = (relative: string) => {
-        return join(prefix, relative)
-      }
-      let live = true
-      const active = () => {
-        if (!live)
-          throw fail(
-            'MIGRATION_FAILED',
-            '移行の下書き（draft）はすでに閉じられています'
+            isWithinNamespace(registeredPrefix, prefix) ||
+            isWithinNamespace(prefix, registeredPrefix))
+        ) {
+          throw createStorageError(
+            'INVALID_ARGUMENT',
+            '移行の namespace が重複しています',
           )
+        }
       }
-      const api: MigrationDraft = {
-        get: (k) => {
-          active()
-          const v = draft[full(k)]
-          return v === undefined ? undefined : clone(v)
+
+      const fromVersion = versions[prefix] ?? 0
+      if (fromVersion > targetVersion) {
+        throw createStorageError(
+          'SCHEMA_TOO_NEW',
+          '保存済みのスキーマがこの移行計画より新しいバージョンです',
+        )
+      }
+      for (
+        let stepNumber = fromVersion + 1;
+        stepNumber <= targetVersion;
+        stepNumber++
+      ) {
+        if (typeof steps[stepNumber] !== 'function') {
+          throw createStorageError(
+            'INVALID_ARGUMENT',
+            `移行ステップ ${stepNumber} がありません`,
+          )
+        }
+      }
+      if (fromVersion === targetVersion) {
+        return { fromVersion, toVersion: targetVersion, applied: [] }
+      }
+
+      const snapshot = await this.read(area, null)
+      const original = Object.create(null) as Record<string, unknown>
+      // The JSON bound applies to a value, never to an entire native area.
+      const draft = Object.create(null) as Record<string, JsonValue>
+      for (const [storageKey, value] of Object.entries(snapshot)) {
+        if (
+          storageKey.startsWith('__webext_utils') ||
+          !isWithinNamespace(storageKey, prefix)
+        ) {
+          continue
+        }
+        original[storageKey] = value
+        draft[storageKey] = cloneJsonValue(value) as JsonValue
+      }
+
+      let draftOpen = true
+      const assertDraftOpen = () => {
+        if (!draftOpen) {
+          throw createStorageError(
+            'MIGRATION_FAILED',
+            '移行の下書き（draft）はすでに閉じられています',
+          )
+        }
+      }
+
+      const draftApi: MigrationDraft = {
+        get: (relativeKey) => {
+          assertDraftOpen()
+          const value = draft[joinStorageKey(prefix, relativeKey)]
+          return value === undefined ? undefined : cloneJsonValue(value)
         },
-        set: (k, v) => {
-          active()
-          draft[full(k)] = clone(v)
+        set: (relativeKey, value) => {
+          assertDraftOpen()
+          draft[joinStorageKey(prefix, relativeKey)] = cloneJsonValue(value)
         },
-        remove: (k) => {
-          active()
-          delete draft[full(k)]
+        remove: (relativeKey) => {
+          assertDraftOpen()
+          delete draft[joinStorageKey(prefix, relativeKey)]
         },
       }
+
       const applied: number[] = []
-      this.migrating.add(area)
+      this.migratingAreas.add(area)
       try {
-        for (let n = from + 1; n <= target; n++) {
+        for (
+          let stepNumber = fromVersion + 1;
+          stepNumber <= targetVersion;
+          stepNumber++
+        ) {
+          const step = steps[stepNumber]
+          if (!step) {
+            throw createStorageError(
+              'INVALID_ARGUMENT',
+              `移行ステップ ${stepNumber} がありません`,
+            )
+          }
           try {
-            await steps[n]!(api)
-            applied.push(n)
+            await step(draftApi)
+            applied.push(stepNumber)
           } catch (cause) {
             throw new WebextError(
               'MIGRATION_FAILED',
               'storage.migrate',
-              `移行ステップ ${n} が失敗しました`,
-              { cause, details: { step: n } }
+              `移行ステップ ${stepNumber} が失敗しました`,
+              { cause, details: { step: stepNumber } },
             )
           }
         }
       } finally {
-        live = false
-        this.migrating.delete(area)
+        draftOpen = false
+        this.migratingAreas.delete(area)
       }
-      const entries: Entry[] = []
-      for (const k of new Set([
+
+      const entries: JournalEntry[] = []
+      for (const storageKey of new Set([
         ...Object.keys(original),
         ...Object.keys(draft),
       ])) {
-        if (equal(original[k], draft[k])) continue
+        if (deepEqual(original[storageKey], draft[storageKey])) continue
         entries.push({
-          key: k,
-          ...(original[k] === undefined
+          key: storageKey,
+          ...(original[storageKey] === undefined
             ? {}
-            : { before: original[k] as JsonValue }),
-          ...(draft[k] === undefined ? {} : { after: draft[k] }),
+            : { before: original[storageKey] as JsonValue }),
+          ...(draft[storageKey] === undefined
+            ? {}
+            : { after: draft[storageKey] }),
         })
       }
-      const journal: Journal = {
+
+      const journal: MigrationJournal = {
         id: crypto.randomUUID(),
         prefix,
-        from,
-        to: target,
+        from: fromVersion,
+        to: targetVersion,
         entries,
       }
-      const [journalArea, journalKey] = this.journalLocation(area)
+
+      const [journalArea, journalKey] = this.getJournalLocation(area)
       // Check the journal and every intermediate write before changing data.
       const journalSnapshot =
         journalArea === area ? snapshot : await this.read(journalArea, null)
-      const unlimitedLocal =
+      const hasUnlimitedLocal =
         (area === 'local' || journalArea === 'local') &&
-        !!this.env.method('permissions', 'contains') &&
+        Boolean(this.env.method('permissions', 'contains')) &&
         (await this.env.call(['permissions', 'contains'], {
           permissions: ['unlimitedStorage'],
         })) === true
-      const staged = { ...journalSnapshot, [journalKey]: journal }
-      this.checkQuota(journalArea, staged, unlimitedLocal)
-      const updated = {
-        ...(journalArea === area ? staged : snapshot),
+
+      const stagedJournal = { ...journalSnapshot, [journalKey]: journal }
+      this.checkQuota(journalArea, stagedJournal, hasUnlimitedLocal)
+
+      const updatedData = {
+        ...(journalArea === area ? stagedJournal : snapshot),
         ...draft,
       }
       // recover() writes updated values before deleting old keys, then metadata.
-      this.checkQuota(area, updated, unlimitedLocal)
-      for (const k of Object.keys(original))
-        if (!Object.hasOwn(draft, k)) delete updated[k]
+      this.checkQuota(area, updatedData, hasUnlimitedLocal)
+
+      for (const storageKey of Object.keys(original)) {
+        if (!Object.hasOwn(draft, storageKey)) delete updatedData[storageKey]
+      }
       this.checkQuota(
         area,
         {
-          ...updated,
-          [META]: { ...versions, [prefix]: target },
+          ...updatedData,
+          [STORAGE_META_KEY]: { ...versions, [prefix]: targetVersion },
         },
-        unlimitedLocal
+        hasUnlimitedLocal,
       )
+
       await this.call(journalArea, 'set', { [journalKey]: journal })
       await this.recover(area)
-      return { fromVersion: from, toVersion: target, applied }
+      return { fromVersion, toVersion: targetVersion, applied }
     })
   }
+
   private checkQuota(
     area: StorageArea,
     values: Record<string, unknown>,
-    unlimitedLocal: boolean
+    hasUnlimitedLocal: boolean,
   ): void {
-    const bytes = (value: unknown) =>
-      new TextEncoder().encode(JSON.stringify(value)).byteLength
+    const encoder = new TextEncoder()
     const entries = Object.entries(values)
     const sizes = entries.map(
-      ([k, v]) => new TextEncoder().encode(k).byteLength + bytes(v)
+      ([storageKey, value]) =>
+        encoder.encode(storageKey).byteLength +
+        encoder.encode(JSON.stringify(value)).byteLength,
     )
+
     // Prefer the native constants, including raised quotas where provided.
-    const total = this.env.value('storage', area, 'QUOTA_BYTES')
+    const nativeTotal = this.env.value('storage', area, 'QUOTA_BYTES')
     // Firefox local uses a dynamic disk quota, not Chrome's fixed local cap.
     // Unknown/disk quotas and unlimitedStorage still use the native check.
-    const limit =
-      area === 'local' && unlimitedLocal
+    const totalLimit =
+      area === 'local' && hasUnlimitedLocal
         ? Infinity
-        : typeof total === 'number'
-          ? total
+        : typeof nativeTotal === 'number'
+          ? nativeTotal
           : area === 'sync'
-            ? 102400
+            ? 102_400
             : area === 'session'
-              ? 10485760
+              ? 10_485_760
               : Infinity
-    const perItem = this.env.value('storage', area, 'QUOTA_BYTES_PER_ITEM')
-    const maxItems = this.env.value('storage', area, 'MAX_ITEMS')
-    if (
-      sizes.reduce((a, b) => a + b, 0) > limit ||
-      (area === 'sync' &&
-        (sizes.some(
-          (n) => n > (typeof perItem === 'number' ? perItem : 8192)
-        ) ||
-          entries.length > (typeof maxItems === 'number' ? maxItems : 512)))
+    const nativePerItem = this.env.value(
+      'storage',
+      area,
+      'QUOTA_BYTES_PER_ITEM',
     )
-      throw fail(
+    const nativeMaxItems = this.env.value('storage', area, 'MAX_ITEMS')
+
+    const totalBytes = sizes.reduce((sum, size) => sum + size, 0)
+    const perItemLimit =
+      typeof nativePerItem === 'number' ? nativePerItem : 8_192
+    const maxItemsLimit =
+      typeof nativeMaxItems === 'number' ? nativeMaxItems : 512
+
+    if (
+      totalBytes > totalLimit ||
+      (area === 'sync' &&
+        (sizes.some((size) => size > perItemLimit) ||
+          entries.length > maxItemsLimit))
+    ) {
+      throw createStorageError(
         'QUOTA_EXCEEDED',
-        '移行データと復旧用のジャーナルがブラウザの保存容量を超えます'
+        '移行データと復旧用のジャーナルがブラウザの保存容量を超えます',
       )
+    }
   }
 }

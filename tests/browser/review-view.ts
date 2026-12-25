@@ -1,7 +1,10 @@
-import { nativeMethod, object } from '../../src/internal/browser'
-import { webextMessaging } from '../../src/messaging'
+import {
+  asRecord as object,
+  getNativeMethod as nativeMethod,
+} from '../../src/internal/browser'
+import { createMessaging } from '../../src/messaging'
 
-const messaging = webextMessaging<{ where: { data: void; response: number } }>()
+const messaging = createMessaging<{ where: () => number }>()
 messaging.on('where', async () => {
   const tab = object(await nativeMethod('tabs', 'getCurrent')?.())
   if (typeof tab?.windowId !== 'number') throw Error('Missing current window')

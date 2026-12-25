@@ -41,7 +41,7 @@ let browserInfo: unknown
 async function webdriver(
   path: string,
   body?: unknown,
-  method = body === undefined ? 'GET' : 'POST'
+  method = body === undefined ? 'GET' : 'POST',
 ): Promise<unknown> {
   const response = await fetch(`${webdriverUrl}${path}`, {
     method,
@@ -63,19 +63,22 @@ function freePort(): number {
     port: 0,
     fetch: () => new Response(''),
   })
-  const port = probe.port!
-  probe.stop(true)
+  const { port } = probe
+  void probe.stop(true)
+  if (port === undefined) throw new Error('Failed to allocate port')
   return port
 }
 const deadline = Date.now() + (manual ? 300000 : 60000)
-async function poll<T>(read: () => Promise<T | undefined>): Promise<T> {
+async function poll<T>(
+  read: () => Promise<T | undefined> | T | undefined,
+): Promise<T> {
   while (Date.now() < deadline) {
     const value = await read()
     if (value !== undefined) return value
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
   throw new Error(
-    `Side panel test timeout (${results.length}/${REPORTS} reports)`
+    `Side panel test timeout (${results.length}/${REPORTS} reports)`,
   )
 }
 try {
@@ -90,14 +93,16 @@ try {
     format: 'iife',
     define: { TEST_ORIGIN: JSON.stringify(`http://127.0.0.1:${server.port}`) },
   })
-  if (!build.success) throw new Error(String(build.logs))
+  if (!build.success) {
+    throw new Error(build.logs.map((log) => log.message).join('\n'))
+  }
   await writeFile(
     join(temp, 'test.html'),
-    '<!doctype html><html lang="en"><meta charset="utf-8"><title>Side panel fixture</title><body><script src="side-panel.js" defer></script>'
+    '<!doctype html><html lang="en"><meta charset="utf-8"><title>Side panel fixture</title><body><script src="side-panel.js" defer></script>',
   )
   await writeFile(
     join(temp, 'panel.html'),
-    '<!doctype html><title>Panel fixture</title><p>Native side panel</p><script src="side-panel-page.js"></script>'
+    '<!doctype html><title>Panel fixture</title><p>Native side panel</p><script src="side-panel-page.js"></script>',
   )
   await writeFile(
     join(temp, 'manifest.json'),
@@ -128,7 +133,7 @@ try {
             background: { service_worker: 'side-panel-background.js' },
             side_panel: { default_path: 'panel.html' },
           }),
-    })
+    }),
   )
   if (firefox) {
     const port = freePort()
@@ -147,12 +152,12 @@ try {
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("browser.aboutwelcome.enabled", false);
-`
+`,
       )
       const app = binary.slice(0, binary.indexOf('.app/') + 4)
       if (!app.endsWith('.app'))
         throw new Error(
-          'FIREFOX_BINARY must point inside a Firefox.app on macOS'
+          'FIREFOX_BINARY must point inside a Firefox.app on macOS',
         )
       browser = Bun.spawn(
         [
@@ -167,7 +172,7 @@ user_pref("browser.aboutwelcome.enabled", false);
           '--marionette',
           ...(manual ? [] : ['-headless']),
         ],
-        { stdout: 'inherit', stderr: 'inherit' }
+        { stdout: 'inherit', stderr: 'inherit' },
       )
     }
     driver = Bun.spawn(
@@ -179,7 +184,7 @@ user_pref("browser.aboutwelcome.enabled", false);
           ? ['--connect-existing', '--marionette-port', String(marionettePort)]
           : []),
       ],
-      { stdout: 'inherit', stderr: 'inherit' }
+      { stdout: 'inherit', stderr: 'inherit' },
     )
     await poll(async () => {
       try {
@@ -220,7 +225,7 @@ user_pref("browser.aboutwelcome.enabled", false);
     })
     await poll(async () => {
       const handles = (await webdriver(
-        `/session/${sessionId}/window/handles`
+        `/session/${sessionId}/window/handles`,
       )) as string[]
       for (const handle of handles) {
         await webdriver(`/session/${sessionId}/window`, { handle })
@@ -231,11 +236,11 @@ user_pref("browser.aboutwelcome.enabled", false);
     })
     if (manual) {
       console.log(
-        'Click the visible fixture button for each step. No privileged WebDriver access is enabled.'
+        'Click the visible fixture button for each step. No privileged WebDriver access is enabled.',
       )
     } else {
       for (let step = 0; step < STEPS; step++) {
-        await poll(async () => (readyStep === step ? true : undefined))
+        await poll(() => (readyStep === step ? true : undefined))
         const element = (await webdriver(`/session/${sessionId}/element`, {
           using: 'css selector',
           value: 'button',
@@ -244,13 +249,13 @@ user_pref("browser.aboutwelcome.enabled", false);
         await poll(async () =>
           (await webdriver(`/session/${sessionId}/element/${id}/enabled`))
             ? true
-            : undefined
+            : undefined,
         )
         await new Promise((resolve) => setTimeout(resolve, 600))
         await webdriver(`/session/${sessionId}/element/${id}/click`, {})
       }
     }
-    await poll(async () => (results.length === REPORTS ? true : undefined))
+    await poll(() => (results.length === REPORTS ? true : undefined))
   } else {
     browser = Bun.spawn(
       [
@@ -266,7 +271,7 @@ user_pref("browser.aboutwelcome.enabled", false);
         ...(process.env.CHROME_FLAGS?.split(' ').filter(Boolean) ?? []),
         'about:blank',
       ],
-      { stdout: 'inherit', stderr: 'inherit' }
+      { stdout: 'inherit', stderr: 'inherit' },
     )
     const port = await poll(async () => {
       try {
@@ -283,10 +288,11 @@ user_pref("browser.aboutwelcome.enabled", false);
       ).json()) as { url: string; webSocketDebuggerUrl: string }[]
       return targets.find((target) => target.url.endsWith('/test.html'))
     })
-    socket = new WebSocket(target.webSocketDebuggerUrl)
+    const ws = new WebSocket(target.webSocketDebuggerUrl)
+    socket = ws
     await new Promise<void>((resolve, reject) => {
-      socket!.onopen = () => resolve()
-      socket!.onerror = () => reject(new Error('CDP connection failed'))
+      ws.onopen = () => resolve()
+      ws.onerror = () => reject(new Error('CDP connection failed'))
     })
     let id = 0
     const pending = new Map<
@@ -296,7 +302,7 @@ user_pref("browser.aboutwelcome.enabled", false);
         reject: (error: Error) => void
       }
     >()
-    socket.onmessage = (event) => {
+    ws.onmessage = (event) => {
       const response = JSON.parse(String(event.data)) as {
         id?: number
         result: Record<string, unknown>
@@ -313,7 +319,7 @@ user_pref("browser.aboutwelcome.enabled", false);
       new Promise<Record<string, unknown>>((resolve, reject) => {
         const messageId = ++id
         pending.set(messageId, { resolve, reject })
-        socket!.send(JSON.stringify({ id: messageId, method, params }))
+        ws.send(JSON.stringify({ id: messageId, method, params }))
       })
     const evaluate = async (expression: string) => {
       const response = await send('Runtime.evaluate', {
@@ -330,10 +336,10 @@ user_pref("browser.aboutwelcome.enabled", false);
     for (let step = 0; step < STEPS; step++) {
       await poll(async () =>
         (await evaluate(
-          `document.querySelector('button')?.dataset.step === '${step}' && !document.querySelector('button').disabled`
+          `document.querySelector('button')?.dataset.step === '${step}' && !document.querySelector('button').disabled`,
         ))
           ? true
-          : undefined
+          : undefined,
       )
       await new Promise((resolve) => setTimeout(resolve, 600))
       // Trusted input dispatch, not element.click() or Runtime userGesture flags.
@@ -352,35 +358,39 @@ user_pref("browser.aboutwelcome.enabled", false);
         clickCount: 1,
       })
     }
-    await poll(async () => (results.length === REPORTS ? true : undefined))
+    await poll(() => (results.length === REPORTS ? true : undefined))
   }
   const failed = results.filter((result) => !result.passed)
   if (failed.length) throw new Error(`${failed.length} side panel tests failed`)
   console.log(
-    `${firefox ? 'Firefox' : 'Chrome'} sidePanel: ${results.length} passed`
+    `${firefox ? 'Firefox' : 'Chrome'} sidePanel: ${results.length} passed`,
   )
 } finally {
   if (process.env.SIDE_PANEL_REPORT)
     await writeFile(
       process.env.SIDE_PANEL_REPORT,
-      JSON.stringify({ browser: browserInfo, results }, null, 2) + '\n'
+      JSON.stringify({ browser: browserInfo, results }, null, 2) + '\n',
     )
   if (sessionId) {
     try {
       await webdriver(`/session/${sessionId}`, undefined, 'DELETE')
-    } catch {}
+    } catch {
+      /* Best-effort session cleanup. */
+    }
   }
   if (firefoxPid) {
     try {
       process.kill(firefoxPid, 'SIGTERM')
-    } catch {}
+    } catch {
+      /* Process may already have exited. */
+    }
   }
   driver?.kill('SIGTERM')
   if (driver) await driver.exited
   socket?.close()
   browser?.kill('SIGINT')
   if (browser) await browser.exited
-  server.stop(true)
+  await server.stop(true)
   await rm(temp, { recursive: true, force: true })
   await rm(profile, { recursive: true, force: true })
 }

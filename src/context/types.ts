@@ -2,15 +2,12 @@
  * {@link ContextInfo} の判定根拠です。
  *
  * - `native`: ブラウザ API から確認した
- * - `registered`: `webextContext.register()` で宣言された
+ * - `registered`: `registerContext()` で宣言された
  * - `verified-record`: popout の記録とタブ・ウィンドウを照合して確認した
  * - `unknown`: 判定できなかった
  */
 export type ContextSource =
-  | 'native'
-  | 'registered'
-  | 'verified-record'
-  | 'unknown'
+  'native' | 'registered' | 'verified-record' | 'unknown'
 
 /** すべての {@link ContextInfo} に共通する情報です。確認できた値だけを持ちます。 */
 export interface ContextMetadata {
@@ -30,11 +27,7 @@ export interface ContextMetadata {
 
 /** 拡張機能のページ（Background 以外の拡張機能 UI）の種類です。 */
 export type ViewKind =
-  | 'popup'
-  | 'side-panel'
-  | 'options'
-  | 'extension-page'
-  | 'devtools'
+  'popup' | 'side-panel' | 'options' | 'extension-page' | 'devtools'
 
 type ViewContext = { [K in ViewKind]: { readonly kind: K } }[ViewKind]
 
@@ -47,12 +40,12 @@ type ViewContext = { [K in ViewKind]: { readonly kind: K } }[ViewKind]
 export type ContentScriptWorld = 'ISOLATED' | 'MAIN'
 
 /**
- * `webextContext.register()` で宣言できる実行場所です。
+ * `registerContext()` で宣言できる実行場所です。
  *
  * @example
  * ```ts
- * webextContext.register({ kind: 'options' })
- * webextContext.register({ kind: 'content-script', world: 'MAIN' })
+ * registerContext({ kind: 'options' })
+ * registerContext({ kind: 'content-script', world: 'MAIN' })
  * ```
  */
 export type ContextRegistration =
@@ -69,15 +62,15 @@ export type ContextRegistration =
  * | `content-script` | Content Script | `world` |
  * | `popup` | ツールバーアイコンのポップアップ | |
  * | `side-panel` | サイドパネル | |
- * | `popout` | `webextPopout` で開いた独立ウィンドウ | `origin`, `windowId`, `associatedTabId?` |
- * | `options` | オプションページ（`register` で宣言） | |
+ * | `popout` | `openPopout()` で開いた独立ウィンドウ | `origin`, `windowId`, `associatedTabId?` |
+ * | `options` | オプションページ（`registerContext` で宣言） | |
  * | `extension-page` | タブで開いた拡張機能のページ | |
  * | `devtools` | 開発者ツールのページ | |
  * | `unknown` | 判定できない | |
  *
  * @example
  * ```ts
- * const context = await webextContext.resolve()
+ * const context = await resolveContext()
  * if (context.kind === 'content-script') console.log(context.world)
  * ```
  */

@@ -1,15 +1,23 @@
+import type { NativePort } from '../internal/browser'
 import type { ErrorCode } from '../internal/errors'
 import type { MessageSender, MessageTarget } from './types'
 
-import { object, validId } from '../internal/browser'
-import { WebextError, nativeError } from '../internal/errors'
-import { assertJson } from '../internal/json'
+import { asRecord, isNativePort, isValidId } from '../internal/browser'
+import { VIEW_TARGET_CONTEXTS } from '../internal/constants'
+import { isErrorCode, toWebextError, WebextError } from '../internal/errors'
+import { assertJsonValue } from '../internal/json'
 
 export const PROTOCOL = '@midra/webext-utils/messaging'
-export const PORT = `${PROTOCOL}/1`
+export const PORT_NAME = `${PROTOCOL}/1`
 export const RECORD_PREFIX = '__webext_utils_messaging_v1__:'
-export const DEFAULT_TIMEOUT = 10000
-export interface Request {
+export const DEFAULT_TIMEOUT_MS = 10_000
+export const MAX_TIMEOUT_MS = 2_147_483_647
+
+const VIEW_CONTEXT_SET: ReadonlySet<string> = new Set(VIEW_TARGET_CONTEXTS)
+
+export type DeliveryMode = 'send' | 'notify' | 'all'
+
+export interface WireRequest {
   protocol: typeof PROTOCOL
   version: 1
   type: 'request'
@@ -17,11 +25,12 @@ export interface Request {
   deadline: number
   name: string
   target: MessageTarget
-  mode: 'send' | 'notify' | 'all'
+  mode: DeliveryMode
   page?: boolean
   data?: unknown
 }
-export interface Endpoint {
+
+export interface EndpointRecord {
   instanceId: string
   generation: number
   context: MessageTarget['context']
@@ -32,7 +41,8 @@ export interface Endpoint {
   documentId?: string
   world?: 'ISOLATED' | 'MAIN'
 }
-export type Reply = {
+
+export type WireReply = {
   protocol: typeof PROTOCOL
   version: 1
   type: 'reply'
@@ -41,160 +51,226 @@ export type Reply = {
   | { ok: true; value?: unknown }
   | { ok: false; error: { code: ErrorCode; message: string } }
 )
-export function fail(code: ErrorCode, message: string): WebextError {
+
+export function createMessagingError(
+  code: ErrorCode,
+  message: string,
+): WebextError {
   return new WebextError(code, 'messaging', message)
 }
-export function wire(type: string, extra: Record<string, unknown> = {}) {
+
+export function createWireMessage(
+  type: string,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
   return { protocol: PROTOCOL, version: 1, type, ...extra }
 }
-export function envelope(value: unknown): Record<string, unknown> | undefined {
-  const v = object(value)
-  if (v?.protocol !== PROTOCOL) return
-  assertJson(value)
-  if (v.version !== 1 || typeof v.type !== 'string')
-    throw fail('VALIDATION_ERROR', '対応していない messaging プロトコルです')
-  return v
-}
-export function name(
+
+export function parseEnvelope(
   value: unknown,
-  internal = false
+): Record<string, unknown> | undefined {
+  const record = asRecord(value)
+  if (record?.protocol !== PROTOCOL) return undefined
+  assertJsonValue(value, 'messaging')
+  if (record.version !== 1 || typeof record.type !== 'string') {
+    throw createMessagingError(
+      'VALIDATION_ERROR',
+      '対応していない messaging プロトコルです',
+    )
+  }
+  return record
+}
+
+export function assertMessageName(
+  value: unknown,
+  allowInternal = false,
 ): asserts value is string {
   if (
     typeof value !== 'string' ||
-    !value.length ||
+    value.length === 0 ||
     value.length > 256 ||
-    (value.startsWith('__webext_utils') && !internal)
-  )
-    throw fail('INVALID_ARGUMENT', 'メッセージ名が不正です')
-}
-const views = new Set([
-  'popup',
-  'side-panel',
-  'popout',
-  'options',
-  'extension-page',
-  'devtools',
-])
-export function target(value: unknown): MessageTarget {
-  const v = object(value)
-  if (!v) throw fail('INVALID_ARGUMENT', '宛先が指定されていません')
-  const allowed = new Set(['context'])
-  if (v.context === 'content-script') {
-    for (const k of ['tabId', 'frameId', 'world', 'documentId', 'instanceId'])
-      allowed.add(k)
-    if (
-      !validId(v.tabId) ||
-      (v.world !== undefined && v.world !== 'ISOLATED' && v.world !== 'MAIN')
-    )
-      throw fail('INVALID_ARGUMENT', 'Content Script の宛先が不正です')
-  } else if (typeof v.context === 'string' && views.has(v.context)) {
-    for (const k of ['tabId', 'windowId', 'documentId', 'instanceId'])
-      allowed.add(k)
-  } else if (v.context !== 'background')
-    throw fail('INVALID_ARGUMENT', '宛先の実行場所が不明です')
-  for (const [key, val] of Object.entries(v)) {
-    if (!allowed.has(key))
-      throw fail(
-        'INVALID_ARGUMENT',
-        `この宛先では使えないフィールドです: ${key}`
-      )
-    if (['tabId', 'frameId', 'windowId'].includes(key) && !validId(val))
-      throw fail('INVALID_ARGUMENT', `${key} が不正です`)
-    if (
-      ['documentId', 'instanceId'].includes(key) &&
-      (typeof val !== 'string' || !val.length)
-    )
-      throw fail('INVALID_ARGUMENT', `${key} が不正です`)
+    (value.startsWith('__webext_utils') && !allowInternal)
+  ) {
+    throw createMessagingError('INVALID_ARGUMENT', 'メッセージ名が不正です')
   }
-  return v as unknown as MessageTarget
 }
-export function request(value: unknown): Request {
-  const v = envelope(value)
+
+export function assertTimeoutMs(value: unknown): asserts value is number {
   if (
-    !v ||
-    v.type !== 'request' ||
-    typeof v.id !== 'string' ||
-    !v.id.length ||
-    v.id.length > 128 ||
-    typeof v.deadline !== 'number' ||
-    !Number.isFinite(v.deadline) ||
-    v.deadline > Date.now() + 2147483647 ||
-    (v.page !== undefined && typeof v.page !== 'boolean') ||
-    !['send', 'notify', 'all'].includes(String(v.mode))
-  )
-    throw fail('VALIDATION_ERROR', '要求の形式が不正です')
-  name(v.name, true)
-  target(v.target)
-  return v as unknown as Request
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value <= 0 ||
+    value > MAX_TIMEOUT_MS
+  ) {
+    throw createMessagingError(
+      'INVALID_ARGUMENT',
+      'timeoutMs にはタイマーで使える正の有限値を指定してください',
+    )
+  }
 }
-export function success(id: string, value: unknown): Reply {
-  assertJson(value, 'messaging.response', true)
+
+export function assertNativePort(value: unknown): NativePort {
+  if (!isNativePort(value)) {
+    throw createMessagingError('VALIDATION_ERROR', 'ブラウザの Port が不正です')
+  }
+  return value
+}
+
+export function parseMessageTarget(value: unknown): MessageTarget {
+  const record = asRecord(value)
+  if (!record) {
+    throw createMessagingError('INVALID_ARGUMENT', '宛先が指定されていません')
+  }
+
+  const allowedKeys = new Set(['context'])
+  if (record.context === 'content-script') {
+    for (const key of [
+      'tabId',
+      'frameId',
+      'world',
+      'documentId',
+      'instanceId',
+    ]) {
+      allowedKeys.add(key)
+    }
+    if (
+      !isValidId(record.tabId) ||
+      (record.world !== undefined &&
+        record.world !== 'ISOLATED' &&
+        record.world !== 'MAIN')
+    ) {
+      throw createMessagingError(
+        'INVALID_ARGUMENT',
+        'Content Script の宛先が不正です',
+      )
+    }
+  } else if (
+    typeof record.context === 'string' &&
+    VIEW_CONTEXT_SET.has(record.context)
+  ) {
+    for (const key of ['tabId', 'windowId', 'documentId', 'instanceId']) {
+      allowedKeys.add(key)
+    }
+  } else if (record.context !== 'background') {
+    throw createMessagingError('INVALID_ARGUMENT', '宛先の実行場所が不明です')
+  }
+
+  for (const [key, fieldValue] of Object.entries(record)) {
+    if (!allowedKeys.has(key)) {
+      throw createMessagingError(
+        'INVALID_ARGUMENT',
+        `この宛先では使えないフィールドです: ${key}`,
+      )
+    }
+    if (
+      (key === 'tabId' || key === 'frameId' || key === 'windowId') &&
+      !isValidId(fieldValue)
+    ) {
+      throw createMessagingError('INVALID_ARGUMENT', `${key} が不正です`)
+    }
+    if (
+      (key === 'documentId' || key === 'instanceId') &&
+      (typeof fieldValue !== 'string' || fieldValue.length === 0)
+    ) {
+      throw createMessagingError('INVALID_ARGUMENT', `${key} が不正です`)
+    }
+  }
+
+  return { ...record } as unknown as MessageTarget
+}
+
+export function parseWireRequest(value: unknown): WireRequest {
+  const record = parseEnvelope(value)
+  if (
+    !record ||
+    record.type !== 'request' ||
+    typeof record.id !== 'string' ||
+    record.id.length === 0 ||
+    record.id.length > 128 ||
+    typeof record.deadline !== 'number' ||
+    !Number.isFinite(record.deadline) ||
+    record.deadline > Date.now() + MAX_TIMEOUT_MS ||
+    (record.page !== undefined && typeof record.page !== 'boolean') ||
+    (record.mode !== 'send' &&
+      record.mode !== 'notify' &&
+      record.mode !== 'all')
+  ) {
+    throw createMessagingError('VALIDATION_ERROR', '要求の形式が不正です')
+  }
+  assertMessageName(record.name, true)
+  parseMessageTarget(record.target)
+  return record as unknown as WireRequest
+}
+
+export function createSuccessReply(id: string, value: unknown): WireReply {
+  assertJsonValue(value, 'messaging.response', true)
   return {
-    ...wire('reply'),
+    ...createWireMessage('reply'),
     id,
     ok: true,
     ...(value === undefined ? {} : { value }),
-  } as Reply
+  } as WireReply
 }
-export function failure(id: string, error: unknown): Reply {
-  const e = nativeError('messaging', error)
+
+export function createFailureReply(id: string, error: unknown): WireReply {
+  const webextError = toWebextError('messaging', error)
   return {
-    ...wire('reply'),
+    ...createWireMessage('reply'),
     id,
     ok: false,
-    error: { code: e.code, message: e.message },
-  } as Reply
+    error: { code: webextError.code, message: webextError.message },
+  } as WireReply
 }
-const codes = new Set<ErrorCode>([
-  'UNSUPPORTED_OPERATION',
-  'PERMISSION_DENIED',
-  'NO_RECEIVER',
-  'AMBIGUOUS_TARGET',
-  'TIMEOUT',
-  'CONTEXT_UNAVAILABLE',
-  'INVALID_ARGUMENT',
-  'SERIALIZATION_ERROR',
-  'VALIDATION_ERROR',
-  'ACCESS_DENIED',
-  'HANDLER_ERROR',
-  'TRANSPORT_CLOSED',
-  'ROUTER_UNAVAILABLE',
-  'MIGRATION_FAILED',
-  'SCHEMA_TOO_NEW',
-  'MIGRATION_CONFLICT',
-  'TAB_NOT_FOUND',
-  'WINDOW_NOT_FOUND',
-  'QUOTA_EXCEEDED',
-  'USER_GESTURE_REQUIRED',
-  'NATIVE_ERROR',
-])
-export function reply(value: unknown, id: string): unknown {
-  const v = envelope(value)
-  if (!v || v.type !== 'reply' || v.id !== id || typeof v.ok !== 'boolean')
-    throw fail('VALIDATION_ERROR', '応答の形式が不正です')
-  if (v.ok) return v.value
-  const e = object(v.error)
-  if (!e || !codes.has(e.code as ErrorCode) || typeof e.message !== 'string')
-    throw fail('VALIDATION_ERROR', '応答のエラー情報が不正です')
-  throw fail(e.code as ErrorCode, e.message)
+
+export function unwrapWireReply(value: unknown, expectedId: string): unknown {
+  const record = parseEnvelope(value)
+  if (
+    !record ||
+    record.type !== 'reply' ||
+    record.id !== expectedId ||
+    typeof record.ok !== 'boolean'
+  ) {
+    throw createMessagingError('VALIDATION_ERROR', '応答の形式が不正です')
+  }
+  if (record.ok) return record.value
+  const errorInfo = asRecord(record.error)
+  if (
+    !errorInfo ||
+    !isErrorCode(errorInfo.code) ||
+    typeof errorInfo.message !== 'string'
+  ) {
+    throw createMessagingError('VALIDATION_ERROR', '応答のエラー情報が不正です')
+  }
+  throw createMessagingError(errorInfo.code, errorInfo.message)
 }
-export function sender(value: unknown, extensionId: unknown): MessageSender {
-  const v = object(value)
-  if (!v || typeof v.id !== 'string' || v.id !== extensionId)
-    throw fail('ACCESS_DENIED', '送信元がこの拡張機能ではありません')
-  const tab = object(v.tab)
+
+export function parseNativeSender(
+  value: unknown,
+  extensionId: unknown,
+): MessageSender {
+  const record = asRecord(value)
+  if (!record || typeof record.id !== 'string' || record.id !== extensionId) {
+    throw createMessagingError(
+      'ACCESS_DENIED',
+      '送信元がこの拡張機能ではありません',
+    )
+  }
+  const tab = asRecord(record.tab)
   return {
-    id: String(v.id),
+    id: record.id,
     trust: 'extension',
-    context: validId(tab?.id) ? 'content-script' : 'extension-page',
-    ...(validId(tab?.id) ? { tabId: tab.id } : {}),
-    ...(validId(tab?.windowId) ? { windowId: tab.windowId } : {}),
-    ...(validId(v.frameId) ? { frameId: v.frameId } : {}),
-    ...(typeof v.documentId === 'string' ? { documentId: v.documentId } : {}),
-    ...(typeof v.url === 'string' ? { url: v.url } : {}),
+    context: isValidId(tab?.id) ? 'content-script' : 'extension-page',
+    ...(isValidId(tab?.id) ? { tabId: tab.id } : {}),
+    ...(isValidId(tab?.windowId) ? { windowId: tab.windowId } : {}),
+    ...(isValidId(record.frameId) ? { frameId: record.frameId } : {}),
+    ...(typeof record.documentId === 'string'
+      ? { documentId: record.documentId }
+      : {}),
+    ...(typeof record.url === 'string' ? { url: record.url } : {}),
   }
 }
-export function isMissing(error: unknown): boolean {
+
+export function isReceivingEndMissing(error: unknown): boolean {
   return (
     error instanceof Error &&
     (error.message ===
@@ -203,10 +279,11 @@ export function isMissing(error: unknown): boolean {
         'Could not establish connection. Receiving end does not exist')
   )
 }
-export async function deadline<T>(
+
+export async function withDeadline<T>(
   promise: Promise<T>,
-  until: number,
-  ...cancellations: Set<(error: WebextError) => void>[]
+  deadlineMs: number,
+  ...cancellationGroups: Set<(error: WebextError) => void>[]
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   let cancel!: (error: WebextError) => void
@@ -215,31 +292,53 @@ export async function deadline<T>(
       promise,
       new Promise<never>((_, reject) => {
         cancel = reject
-        for (const group of cancellations) group.add(cancel)
+        for (const group of cancellationGroups) group.add(cancel)
         timer = setTimeout(
-          () => reject(fail('TIMEOUT', 'messaging の応答期限を過ぎました')),
-          Math.max(0, until - Date.now())
+          () =>
+            reject(
+              createMessagingError(
+                'TIMEOUT',
+                'messaging の応答期限を過ぎました',
+              ),
+            ),
+          Math.max(0, deadlineMs - Date.now()),
         )
       }),
     ])
   } finally {
     clearTimeout(timer)
-    for (const group of cancellations) group.delete(cancel)
+    for (const group of cancellationGroups) group.delete(cancel)
   }
 }
-export function matches(e: Endpoint, t: MessageTarget, all: boolean): boolean {
-  if (e.context !== t.context) return false
-  for (const key of ['tabId', 'windowId', 'instanceId', 'documentId'] as const)
+
+export function matchesTarget(
+  endpoint: EndpointRecord,
+  target: MessageTarget,
+  isBroadcast: boolean,
+): boolean {
+  if (endpoint.context !== target.context) return false
+  for (const key of [
+    'tabId',
+    'windowId',
+    'instanceId',
+    'documentId',
+  ] as const) {
     if (
-      key in t &&
-      t[key as keyof MessageTarget] !== undefined &&
-      t[key as keyof MessageTarget] !== e[key]
-    )
+      key in target &&
+      target[key as keyof MessageTarget] !== undefined &&
+      target[key as keyof MessageTarget] !== endpoint[key]
+    ) {
       return false
-  if (t.context === 'content-script') {
-    if ((t.world ?? 'ISOLATED') !== e.world) return false
-    if ((t.frameId !== undefined || !all) && (t.frameId ?? 0) !== e.frameId)
+    }
+  }
+  if (target.context === 'content-script') {
+    if ((target.world ?? 'ISOLATED') !== endpoint.world) return false
+    if (
+      (target.frameId !== undefined || !isBroadcast) &&
+      (target.frameId ?? 0) !== endpoint.frameId
+    ) {
       return false
+    }
   }
   return true
 }

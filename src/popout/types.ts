@@ -24,7 +24,7 @@ export interface PopoutBaseOptions {
   /**
    * popout に関連付けるタブの ID です。
    *
-   * 指定すると、ハンドルの `getTab()` / `activateTab()` / `messageTarget()` でこのタブを操作できます。
+   * 指定すると、ハンドルの `getTab()` / `activateTab()` / `associatedTabTarget()` でこのタブを操作できます。
    * 関連付けは固定で、アクティブなタブには追従しません。
    */
   associatedTabId?: number
@@ -78,18 +78,18 @@ export interface SidePanelPopoutOptions extends PopoutBaseOptions {
   sourceTarget?: never
   /**
    * サイドパネルは popout を開いた後に閉じられないため（ブラウザがユーザー操作を要求するため）、指定できません。
-   * 閉じる場合は、ユーザー操作の処理内で `webextSidePanel.close()` を呼び出してください。
+   * 閉じる場合は、ユーザー操作の処理内で `closeSidePanel()` を呼び出してください。
    */
   closeOriginal?: never
 }
 
 /**
- * `webextPopout.open()` のオプションです。`source` で元にする UI を指定します。
+ * `openPopout()` のオプションです。`source` で元にする UI を指定します。
  *
  * @example
  * ```ts
- * await webextPopout.open({ source: 'popup', reuseKey: 'main' })
- * await webextPopout.open({ source: 'side-panel', associatedTabId: 42 })
+ * await openPopout({ source: 'popup', reuseKey: 'main' })
+ * await openPopout({ source: 'side-panel', associatedTabId: 42 })
  * ```
  */
 export type PopoutOptions = PopupPopoutOptions | SidePanelPopoutOptions
@@ -130,8 +130,8 @@ export type OriginalUiClose =
   | { readonly status: 'not-requested' | 'closed' | 'unsupported' }
   | { readonly status: 'failed'; readonly error: WebextError }
 
-/** {@link PopoutHandle.messageTarget} のオプションです。 */
-export interface PopoutMessageTargetOptions {
+/** {@link PopoutHandle.associatedTabTarget} のオプションです。 */
+export interface PopoutTabTargetOptions {
   /**
    * 宛先のフレーム ID です。
    *
@@ -153,9 +153,9 @@ export interface PopoutMessageTargetOptions {
  *
  * @example
  * ```ts
- * const popout = await webextPopout.open({ source: 'popup', associatedTabId: 42 })
- * await popout.activateTab()
- * await popout.close()
+ * const handle = await openPopout({ source: 'popup', associatedTabId: 42 })
+ * await handle.activateTab()
+ * await handle.close()
  * ```
  */
 export interface PopoutHandle {
@@ -175,7 +175,7 @@ export interface PopoutHandle {
   readonly bounds: PopoutBounds
   /** 作成時のオプション（ページなどは解決後の値）です。 */
   readonly options: Readonly<PopoutOptions>
-  /** `closeOriginal` の結果です。`get()` などで取得したハンドルでは `not-requested` です。 */
+  /** `closeOriginal` の結果です。`getPopout()` などで取得したハンドルでは `not-requested` です。 */
   readonly originalUiClose: OriginalUiClose
   /** popout ウィンドウを閉じます。既に閉じている場合は何もしません。 */
   close(): Promise<void>
@@ -190,12 +190,12 @@ export interface PopoutHandle {
   /** 関連付けたタブをアクティブにし、そのウィンドウにフォーカスします。 */
   activateTab(): Promise<void>
   /**
-   * 関連付けたタブの Content Script を `webextMessaging` の宛先として返します。
+   * 関連付けたタブの Content Script を messaging の宛先として返します。
    *
    * @example
    * ```ts
-   * await messaging.send('page:title', undefined, { target: popout.messageTarget() })
+   * const title = await messaging.to(handle.associatedTabTarget()).send('page:title')
    * ```
    */
-  messageTarget(options?: PopoutMessageTargetOptions): ContentScriptTarget
+  associatedTabTarget(options?: PopoutTabTargetOptions): ContentScriptTarget
 }
